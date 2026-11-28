@@ -170,6 +170,49 @@ class HUDModelTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_PYSIDE6, 'PySide6 not installed')
 class QtHUDSmokeTests(unittest.TestCase):
+    def test_wrapped_detail_content_and_feedback_fit_the_painted_card(self):
+        from PySide6.QtGui import QFontMetricsF
+        from PySide6.QtWidgets import QApplication
+        from hud_qt import QtHUDWindow, WRAPPED_TEXT
+        from PySide6.QtCore import QRectF
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
+            try:
+                w.view_mode = 'expanded'
+                w.sessions = [dict(id='chat', name='核对统计刷新过程中的状态栏以及费用估算完整显示的情况')]
+                w.thread = 'chat'
+                snap = w.hud_snapshot()
+                note = '更新失败，沿用缓存 · 128 条待定价 · 用量记录不完整 · 未记速度按标准档' * 3
+                snap['cost'] = dict(turn='¥119.29', session='¥123,456,789.99（部分）', fx_date='2026-11-27', note=note)
+                quota = dict(label='7 天额度', reset_text='', alert_level='ok', remaining_text='余 72%', remaining_percent=72)
+                for count in (0, 1, 2):
+                    for spark in ([], [dict(valid=True, rate=42)]*3):
+                        for feedback in (False, True):
+                            snap['quotas'] = [quota]*count
+                            snap['turn']['sparkline'] = spark
+                            snap['feedback'].update(visible=feedback, level='warning', action='retry', action_label='重读', message='正在重读')
+                            w._sync_size_immediate(snap)
+                            w.grab()
+                            regions = {action: rect for rect, action, _ in w._hit_regions}
+                            note_rect = regions['cost-note']
+                            text_height = QFontMetricsF(w._font(9.5)).boundingRect(
+                                QRectF(0, 0, note_rect.width(), 10000), WRAPPED_TEXT, note).height()
+                            self.assertGreater(text_height, 14)
+                            self.assertGreaterEqual(note_rect.height(), text_height)
+                            last = regions['retry'] if feedback else note_rect
+                            if feedback:
+                                self.assertGreater(last.top(), note_rect.bottom())
+                            self.assertGreaterEqual(w.logical_height-last.bottom(), 12)
+                            title = snap['header']['full_title']
+                            self.assertNotIn('…', title)
+                            self.assertGreater(regions['chat-title'].width(), 300)
+            finally:
+                w.close()
+                w.meter.db.close()
+
     def test_native_host_and_legacy_offsets_on_mixed_dpi_monitors(self):
         from PySide6.QtCore import QRect
         from hud_qt import _qt_host_frame

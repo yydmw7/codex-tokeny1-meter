@@ -61,6 +61,14 @@ class RoutingTests(unittest.TestCase):
     def test_unknown_broadcasts_and_bad_ids_ignored(self):
         self.r.consume(event('chatgpt:hello'));self.r.consume(dict(type='broadcast',method='other',params={}))
         self.assertEqual(self.r.snapshot()['ids'],[])
+
+    def test_repeated_disconnect_does_not_publish_a_new_route(self):
+        self.assertTrue(self.r.reset(False))
+        offline = self.r.snapshot()
+        for _ in range(4):
+            self.assertFalse(self.r.reset(False))
+            self.assertEqual(self.r.snapshot(), offline)
+        self.assertTrue(self.r.reset(True))
     def test_target_region_matches_reference_at_native_resolution(self):
         x,y=dock_position(dict(x=0,y=0,width=2560,height=1440,work=[0,0,2560,1400]),344,448)
         self.assertGreaterEqual(x,2175);self.assertLessEqual(x+344,2535)

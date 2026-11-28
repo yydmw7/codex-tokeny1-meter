@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from composer import composer_inks
-from hud_model import VIEW_MODES, cycle_view_mode, hud_dimensions
+from hud_model import DETAIL_WIDTH, VIEW_MODES, cycle_view_mode, detail_layout, hud_dimensions
 from native_window import apply_acrylic, configure_hwnd, show_hwnd_noactivate
 from pixel import GLYPHS, digit_cells
 from placement import OverlayPlacement
@@ -53,6 +53,7 @@ from widget import RuntimeEngine
 
 WM_MOUSEACTIVATE = 0x0021
 MA_NOACTIVATE = 3
+WRAPPED_TEXT = Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWrapAnywhere
 
 
 def _qcolor(hex_str, alpha=255):
@@ -327,6 +328,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._toast_text = ''
         self._toast_until = 0.0
         self._pulse_phase = 0.0
+        self._strip_paint_key = None
         self._morph_start_geom: QRect | None = None
         self._morph_end_geom: QRect | None = None
         self._morph_anim = QVariantAnimation(self)
@@ -548,6 +550,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         if self.isVisible():
             self.hide()
         self.visible = False
+        self._strip_paint_key = None
         self._sync_pulse_timer(False)
 
     def _ui_pos(self):
@@ -581,6 +584,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
     def _show_toast(self, text, seconds=1.6):
         self._toast_text = text
         self._toast_until = time.monotonic() + seconds
+        if self.composer_strip and self._display_state == 'pill':
+            return
         self._sync_pulse_timer(True)
         self.update()
 
@@ -622,10 +627,29 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         return self.placement.anchored_position(frame, width, height, fallback)
 
     def _compute_logical_size(self, state, snap):
-        has_spark = len(snap['turn']['sparkline']) >= 2
-        return hud_dimensions(state, len(snap['quotas']), snap['feedback']['visible'], has_sparkline=has_spark)
+        if state == 'expanded':
+            return DETAIL_WIDTH, self._detail_layout(snap, DETAIL_WIDTH).height
+        return hud_dimensions(state, len(snap['quotas']), snap['feedback']['visible'])
+
+    def _detail_layout(self, snap, width):
+        def text_height(font, text, space, minimum):
+            bounds = QFontMetricsF(font).boundingRect(QRectF(0, 0, max(1, space), 100000), WRAPPED_TEXT, text)
+            return max(minimum, math.ceil(bounds.height()))
+
+        header, cost = snap['header'], snap['cost']
+        title = ('' if header['follow'] else '固定 · ') + header['full_title']
+        col_width = (width - 32) / 2 - 3
+        amounts = ('本轮  ' + cost['turn'], '本对话  ' + cost['session'])
+        return detail_layout(
+            len(snap['quotas']), snap['feedback']['visible'], len(snap['turn']['sparkline']) >= 2,
+            model_height=text_height(self._font(9.5, medium=True, mono=True), header['model'], width-192, 14),
+            title_height=text_height(self._font(12, medium=True), title, width-34, 18),
+            amount_height=max(text_height(self._font(11, medium=True), value, col_width, 18) for value in amounts),
+            note_height=text_height(self._font(9.5), cost['note'], width-34, 14),
+        )
 
     def _target_geometry(self, state, snap):
+        self._paint_snapshot = snap
         self._display_state = state
         frame = self._placement_frame()
         strip = self.composer_strip
@@ -714,13 +738,13 @@ class QtHUDWindow(QWidget, RuntimeEngine):
     def _active_theme(self):
         base = hud_theme(self.skin)
         if self.skin == 'transparent':
-            sampled = self.themes['header']
+            sampled = palette(self.composer_background) if self.composer_strip else self.themes['header']
             dark_bg = sampled['fg'].lower() in ('#ffffff', '#dee0e0') or QColor(sampled['bg']).lightness() < 128
             base.update(
                 dark=dark_bg,
                 bg=sampled['bg'],
                 surface=sampled['bg'],
-                surface_alpha=172 if (self.hover or self._display_state != 'pill') else 118,
+                surface_alpha=249 if self._display_state == 'expanded' else (172 if self.hover or self._display_state != 'pill' else 118),
                 tile=mix(sampled['fg'], sampled['bg'], 0.12),
                 tile_alpha=155,
                 fg=sampled['fg'],
@@ -773,11 +797,12 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             inside = self._pointer_inside()
             fg_ok = self._demo_mode or (not self.host) or (self.desktop_colors.foreground() in allowed)
             self._set_hover(inside and fg_ok)
-            if self.skin == 'transparent' and (not self.composer_strip or self.panel_open) and time.monotonic() - self.color_sample_at >= 1.0:
+            if self.skin == 'transparent' and not self.composer_strip and time.monotonic() - self.color_sample_at >= 1.0:
                 self.color_sample_at = time.monotonic()
                 origin = self.screen().geometry().topLeft()
                 ratio = self.devicePixelRatioF()
-                points = sample_points(g.x(), g.y(), g.width(), 4, max(12, g.height() - 4))
+                # Sample alongside the card, outside its composited surface.
+                points = sample_points(g.x()-7, g.y(), g.width()+14, 4, max(12, g.height()-4))
                 native_points = [(origin.x() + round((x-origin.x())*ratio),
                                   origin.y() + round((y-origin.y())*ratio)) for x, y in points]
                 colors = self.desktop_colors.sample(native_points, allowed)
@@ -895,13 +920,18 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._pulse_phase = (self._pulse_phase + 0.14) % (math.tau)
         if self._toast_text and time.monotonic() >= self._toast_until:
             self._toast_text = ''
-            snap = self.hud_snapshot()
+            snap = self._paint_snapshot
             if not (self.visible and self.app_active and snap['header']['pulse']):
                 self._sync_pulse_timer(False)
-        self.update()
+            self.update()
+        else:
+            # Only the status dot animates. Keep the rest of the toolbar and card still.
+            self.update(QRectF(8*self.render_scale, 10*self.render_scale,
+                               24*self.render_scale, 25*self.render_scale).toAlignedRect())
 
     def draw(self):
         snap = self.hud_snapshot()
+        self._paint_snapshot = snap
         target = self._target_display_state()
         if self._morph_anim.state() == QVariantAnimation.Stopped and self._press_pos is None and not self._menu_open and self.selector is None:
             if target != self._display_state:
@@ -913,13 +943,24 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
             self.history = self.history[-30:]
             self.last_render = state_key
+        inline = self.composer_strip and self._display_state == 'pill'
+        if inline:
+            self._sync_pulse_timer(False)
+            key = (self.composer_strip.logical_width, self.render_scale, self.composer_background,
+                   snap['turn']['speed_value'], snap['session']['total_text'] if self.composer_strip.logical_width == self.composer_strip.wide else None)
+            if key == self._strip_paint_key:
+                return
+            self._strip_paint_key = key
+            self.update()
+            return
+        self._strip_paint_key = None
         toast_alive = bool(self._toast_text and time.monotonic() < self._toast_until)
         self._sync_pulse_timer(bool(self.visible and self.app_active and (snap['header']['pulse'] or toast_alive)))
         self.update()
 
     # --- Mouse interaction ---
     def _logical_pos(self, pos: QPointF) -> QPointF:
-        s = max(0.25, self.render_scale)
+        s = self.render_scale
         return QPointF(pos.x() / s, pos.y() / s)
 
     def _hit_test(self, lpos: QPointF):
@@ -1631,31 +1672,26 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         # 1) Header Bar: Live dot + Chat title + Model pill + Vector icon toolbar
         dot_color = self._tone_color(theme, snap['header']['status_tone'])
         self._draw_status_dot(p, pad + 4.0, 23.0, dot_color, snap['header']['pulse'])
-        tb_left = self._draw_toolbar(p, w, 12.0, theme, show_all=True)
-
-        # Model pill chip sits cleanly to left of toolbar when room permits
+        self._draw_toolbar(p, w, 12.0, theme, show_all=True)
+        layout = self._detail_layout(snap, DETAIL_WIDTH)
         model = snap['header']['model']
-        title_right = tb_left - 6.0
         if model:
             p.setFont(self._font(9.5, medium=True, mono=True))
-            mw = min(84.0, QFontMetricsF(p.font()).horizontalAdvance(model) + 12.0)
-            mrect = QRectF(tb_left - mw - 6.0, 14.0, mw, 18.0)
+            mw = max(12.0, min(w-180, math.ceil(QFontMetricsF(p.font()).horizontalAdvance(model)) + 12))
+            mrect = QRectF(pad + 14, 12, mw, layout.title_top-16)
             self._draw_rounded_box(p, mrect, 5.5, tile_fill, tile_border, 0.8)
             p.setPen(QColor(theme['muted']))
-            melided = QFontMetricsF(p.font()).elidedText(model, Qt.ElideRight, mw - 8.0)
-            p.drawText(mrect, Qt.AlignCenter, melided)
-            title_right = mrect.left() - 6.0
+            p.drawText(mrect.adjusted(5, 0, -5, 0), WRAPPED_TEXT, model)
 
-        title_rect = QRectF(pad + 14.0, 12.0, max(52.0, title_right - (pad + 14.0)), 22.0)
+        title_rect = QRectF(pad, layout.title_top, w-2*pad, layout.header_bottom-layout.title_top-8)
         self._hit_regions.append((title_rect, 'chat-title', '单击切换对话，解锁后可拖动'))
         p.setFont(self._font(12, medium=True))
         p.setPen(QColor(theme['accent'] if self._hover_target == 'chat-title' else theme['fg']))
         prefix = '' if snap['header']['follow'] else '固定 · '
-        title_txt = QFontMetricsF(p.font()).elidedText(prefix + snap['header']['chat_title'], Qt.ElideRight, title_rect.width())
-        p.drawText(title_rect, Qt.AlignVCenter | Qt.AlignLeft, title_txt)
+        p.drawText(title_rect, WRAPPED_TEXT, prefix + snap['header']['full_title'])
 
         # Divider 1
-        y = 43.0
+        y = layout.header_bottom
         p.setPen(QPen(_qcolor(theme['border'], max(22, theme['border_alpha'])), 1.0))
         p.drawLine(QPointF(pad, y), QPointF(w - pad, y))
 
@@ -1783,7 +1819,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             y += 19.0
 
         # Divider 2
-        y += 11.0
+        y = layout.session_divider
         p.setPen(QPen(_qcolor(theme['border'], max(22, theme['border_alpha'])), 1.0))
         p.drawLine(QPointF(pad, y), QPointF(w - pad, y))
 
@@ -1841,7 +1877,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         p.drawText(QRectF(w - pad - 82.0, y - 1.0, 82.0, 14.0), Qt.AlignVCenter | Qt.AlignRight, f"缓存 {snap['session']['cached_text']}")
 
         # Divider 3
-        y += 20.0
+        y = layout.quota_heading - 10
         p.setPen(QPen(_qcolor(theme['border'], max(22, theme['border_alpha'])), 1.0))
         p.drawLine(QPointF(pad, y), QPointF(w - pad, y))
 
@@ -1852,7 +1888,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         p.drawText(QRectF(pad, y, 80.0, 16.0), Qt.AlignVCenter | Qt.AlignLeft, '账户额度')
         p.setFont(self._font(9.5))
         p.setPen(QColor(theme['faint']))
-        p.drawText(QRectF(w - pad - 80.0, y, 80.0, 16.0), Qt.AlignVCenter | Qt.AlignRight, '本地快照')
+        p.drawText(QRectF(w-pad-156, y, 156, 16), Qt.AlignVCenter | Qt.AlignRight, snap['quota_caption'])
         y += 22.0
 
         quotas = snap['quotas']
@@ -1894,28 +1930,27 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 y += 36.0
 
         cost = snap['cost']
+        y = layout.cost_heading
         p.setFont(self._font(11, medium=True))
         p.setPen(QColor(theme['fg']))
         p.drawText(QRectF(pad, y, w-2*pad, 17), Qt.AlignVCenter, '费用估算 · 人民币')
         for i, (label, value) in enumerate((('本轮', cost['turn']), ('本对话', cost['session']))):
             col = (w-2*pad)/2
-            rect = QRectF(pad+i*col, y+19, col-2, 18)
+            rect = QRectF(pad+i*col, y+19, col-2, layout.basis_top-y-21)
             p.setFont(self._font(11, medium=True))
-            p.drawText(rect, Qt.AlignVCenter, f'{label}  {value}')
+            p.drawText(rect, WRAPPED_TEXT, f'{label}  {value}')
         p.setFont(self._font(9.5))
         p.setPen(QColor(theme['muted']))
         basis = 'Codex 企业公开价 · ' + ('汇率 ' + cost['fx_date'] if cost['fx_date'] else '等待汇率')
-        p.drawText(QRectF(pad, y+39, w-2*pad, 14), Qt.AlignVCenter, basis)
+        p.drawText(QRectF(pad, layout.basis_top, w-2*pad, 14), Qt.AlignVCenter, basis)
         if cost['note']:
-            note_rect = QRectF(pad, y+53, w-2*pad, 14)
-            note = QFontMetricsF(p.font()).elidedText(cost['note'], Qt.ElideRight, note_rect.width())
-            p.drawText(note_rect, Qt.AlignVCenter, note)
+            note_rect = QRectF(pad, layout.note_top, w-2*pad, layout.feedback_top-6-layout.note_top)
+            p.drawText(note_rect, WRAPPED_TEXT, cost['note'])
             self._hit_regions.append((note_rect, 'cost-note', cost['note']))
-        y += 68
 
         # 5) Actionable Feedback Banner (only when needed)
         if snap['feedback']['visible']:
-            self._draw_feedback_banner(p, w, y + 4.0, snap, theme)
+            self._draw_feedback_banner(p, w, layout.feedback_top, snap, theme)
 
         # Transient toast chip (e.g. "缩放 125%" / "主题：凝霜浅雾")
         if self._toast_text and time.monotonic() < self._toast_until:
@@ -1933,11 +1968,11 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
-        scale = max(0.25, self.render_scale)
+        scale = self.render_scale
         p.scale(scale, scale)
         w = QWidget.width(self) / scale
         h = QWidget.height(self) / scale
-        snap = self.hud_snapshot()
+        snap = self._paint_snapshot
         theme = self._active_theme()
 
         # During morph animation, smoothly cross-clip/paint the target or pill cleanly

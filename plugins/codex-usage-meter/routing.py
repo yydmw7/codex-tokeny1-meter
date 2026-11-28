@@ -14,7 +14,12 @@ def normalized(value):return re.sub(r'\s+','',value or '').casefold()
 class ActiveRoutes:
     def __init__(self):self.connected=False;self.routes={};self.version=0
     def reset(self,connected):
-        self.connected=connected;self.routes.clear();self.version+=1
+        if self.connected == connected and not self.routes:
+            return False
+        self.connected = connected
+        self.routes.clear()
+        self.version += 1
+        return True
     def consume(self,message):
         if message.get('type')!='broadcast':return False
         method=message.get('method');p=message.get('params') or {}
@@ -94,7 +99,9 @@ class IPCMonitor:
         while not self.stopped.is_set():
             try:
                 with open(r'\\.\pipe\codex-ipc','r+b',buffering=0) as stream:
-                    self.stream=stream;self.router.reset(True);self.publish();delay=.35
+                    self.stream=stream
+                    if self.router.reset(True):self.publish()
+                    delay=.35
                     message=dict(type='request',requestId=str(uuid.uuid4()),sourceClientId='initializing-client',version=0,
                                  method='initialize',params={'clientType':'codex-usage-meter'})
                     payload=json.dumps(message,separators=(',',':')).encode()
@@ -104,7 +111,8 @@ class IPCMonitor:
                         if isinstance(event,dict) and self.router.consume(event):self.publish()
             except (OSError,EOFError,ValueError):pass
             finally:
-                self.stream=None;self.router.reset(False);self.publish()
+                self.stream=None
+                if self.router.reset(False):self.publish()
             self.stopped.wait(delay);delay=min(5,delay*2)
     def close(self):
         self.stopped.set()

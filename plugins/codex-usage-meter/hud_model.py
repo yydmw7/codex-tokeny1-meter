@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 
 
 VIEW_MODES = {
@@ -15,6 +16,8 @@ VIEW_MODES = {
     'compact': '常驻精简速率卡',
     'expanded': '常驻完整面板',
 }
+
+DETAIL_WIDTH = 348
 
 
 def compact_tokens(value):
@@ -103,11 +106,12 @@ def truncate_text(text, limit=18):
     return text[: max(1, limit - 1)] + '…'
 
 
-def resolve_chat_title(thread, sessions, follow=True):
+def resolve_chat_title(thread, sessions, follow=True, limit=22):
     if thread and sessions:
         for row in sessions:
             if row.get('id') == thread and row.get('name'):
-                return truncate_text(row['name'], 22)
+                name = ' '.join(str(row['name']).split())
+                return truncate_text(name, limit) if limit is not None else name
     if thread:
         return f'对话 {str(thread)[:8]}'
     return '自动跟随对话' if follow else '未选择对话'
@@ -273,6 +277,7 @@ def build_hud_snapshot(
     recent=None,
     total=None,
     windows=None,
+    quota_caption='本地快照',
     cost=None,
     now_wall=None,
     now_mono=None,
@@ -290,7 +295,7 @@ def build_hud_snapshot(
     )
     pulse = bool(loading or active)
 
-    chat_title = resolve_chat_title(thread, sessions or [], follow=follow)
+    chat_title = resolve_chat_title(thread, sessions or [], follow=follow, limit=None)
     model_name = clean_model_name(getattr(tail, 'model', '')) if (tail and not loading) else ''
 
     speed_value = format_speed_readout(rate, loading, perf_kind)
@@ -404,7 +409,8 @@ def build_hud_snapshot(
     return dict(
         cost=cost if cost and not loading else dict(turn='—', session='—', fx_date=None, note=''),
         header=dict(
-            chat_title=chat_title,
+            chat_title=truncate_text(chat_title, 22),
+            full_title=chat_title,
             thread_short=str(thread)[:8] if thread else '',
             model=model_name,
             follow=bool(follow),
@@ -449,10 +455,41 @@ def build_hud_snapshot(
         ),
         quotas=quota_items,
         lowest_quota=lowest_quota,
-        quota_empty_text='等待快照' if loading else '暂无快照',
+        quota_caption=quota_caption,
+        quota_empty_text='等待读取额度' if loading else '暂无有效额度快照',
         feedback=feedback,
         pill_secondary=pill_secondary,
     )
+
+
+@dataclass(frozen=True)
+class DetailLayout:
+    title_top: int
+    header_bottom: int
+    session_divider: int
+    quota_heading: int
+    cost_heading: int
+    basis_top: int
+    note_top: int
+    feedback_top: int
+    height: int
+
+
+def detail_layout(quota_count, has_feedback, has_sparkline, *, model_height=14, title_height=18,
+                  amount_height=18, note_height=14):
+    title_top = 12 + max(22, model_height + 6) + 4
+    header_bottom = title_top + title_height + 8
+    # Heading, speed, metric tiles, optional history, and spacing to the divider.
+    session_divider = header_bottom + 10 + 23 + 43 + 46 + (28 if has_sparkline else 0) + 11
+    quota_heading = session_divider + 10 + 20 + 50 + 20 + 10
+    cost_heading = quota_heading + 22 + (36 * quota_count if quota_count else 22)
+    basis_top = cost_heading + 19 + amount_height + 2
+    note_top = basis_top + 14
+    content_bottom = note_top + note_height
+    feedback_top = content_bottom + 6
+    height = (feedback_top + 28 if has_feedback else content_bottom) + 14
+    return DetailLayout(title_top, header_bottom, session_divider, quota_heading, cost_heading,
+                        basis_top, note_top, feedback_top, height)
 
 
 def hud_dimensions(display_state, quota_count, has_feedback, has_sparkline=False):
@@ -461,11 +498,7 @@ def hud_dimensions(display_state, quota_count, has_feedback, has_sparkline=False
         return (264, 42)
     if display_state == 'compact':
         return (298, 118 + (38 if has_feedback else 0))
-    # Expanded detail HUD card with generous bottom breathing room for resize grip
-    quota_h = 46 if quota_count == 0 else 30 + quota_count * 36
-    spark_h = 28 if has_sparkline else 0
-    feedback_h = 40 if has_feedback else 0
-    return (348, 346 + spark_h + quota_h + feedback_h)
+    return (DETAIL_WIDTH, detail_layout(quota_count, has_feedback, has_sparkline).height)
 
 
 def anchored_morph_position(x, y, old_w, old_h, new_w, new_h, bounds=None):

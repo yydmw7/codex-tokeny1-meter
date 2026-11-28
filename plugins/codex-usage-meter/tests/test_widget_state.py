@@ -20,6 +20,34 @@ class Root:
     def deiconify(self):pass
 
 class WidgetStateTests(unittest.TestCase):
+    def test_reconnect_without_a_new_chat_keeps_verified_readings_visible(self):
+        w = self.widget()
+        w.thread = w.load_target = w.confirmed_thread = A
+        w.sessions = [dict(id=A, name='同一个对话')]
+        w.host = dict(hwnd=1, headers=['同一个对话'])
+        w.loading, w.follow = False, True
+        w.ipc = dict(connected=True, ids=[A])
+        for connected in (False, False, True, False):
+            w.q.put(('ipc', dict(connected=connected, ids=[])))
+            w.pump_queue()
+            self.assertFalse(w.loading)
+            self.assertEqual(w.confirmed_thread, A)
+        w.q.put(('ipc', dict(connected=True, ids=[B])))
+        w.q.put(('polled', (w.epoch, 'late old data')))
+        w.pump_queue()
+        self.assertTrue(w.loading)
+        self.assertIsNone(w.confirmed_thread)
+
+    def test_losing_the_only_ipc_evidence_requires_a_fresh_route(self):
+        w = self.widget()
+        w.thread = w.load_target = w.confirmed_thread = A
+        w.host, w.sessions = dict(hwnd=1, headers=[]), []
+        w.loading = False
+        w.ipc = dict(connected=True, ids=[A])
+        w.accept_ipc(dict(connected=False, ids=[]))
+        self.assertTrue(w.loading)
+        self.assertIsNone(w.confirmed_thread)
+
     def widget(self):
         w=Widget.__new__(Widget);w.root=Root();w.q=queue.Queue();w.epoch=2;w.tails={};w.tail=None
         w.follow=True;w.confirmed_thread=B;w.loading=True;w.error=None

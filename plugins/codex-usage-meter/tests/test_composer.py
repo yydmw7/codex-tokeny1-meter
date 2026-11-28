@@ -63,6 +63,34 @@ class ComposerLayoutTests(unittest.TestCase):
 
 
 class ComposerWindowTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
+    def test_inline_updates_paint_only_when_visible_text_changes_and_do_not_pulse(self):
+        from PySide6.QtWidgets import QApplication
+        from hud_qt import QtHUDWindow
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
+            try:
+                w.follow = False
+                w.accept_frames(self.frame(440))
+                app.processEvents()
+                snap = w.hud_snapshot()
+                snap['header']['pulse'] = True
+                with patch.object(w, 'hud_snapshot', return_value=snap), patch.object(w, 'update') as repaint:
+                    w.draw()
+                    repaint.reset_mock()
+                    for _ in range(5):
+                        w.draw()
+                    repaint.assert_not_called()
+                    self.assertFalse(w._pulse_timer.isActive())
+                    snap['turn']['speed_value'] = '37.9'
+                    w.draw()
+                    repaint.assert_called_once()
+            finally:
+                w.close()
+                w.meter.db.close()
+
     def frame(self, gap):
         frame = dict(hwnd=77, pid=22, is_codex=True, x=-4400, y=0, width=1100, height=800,
                      work=[-4400,0,-3300,800], composer_controls=controls(-4140,-4140+gap))
@@ -163,6 +191,12 @@ class ComposerWindowTests(unittest.TestCase):
                 self.assertIn('累计 —', painted())
                 w.accept_frames(self.frame(155))
                 self.assertEqual(painted(), ['-- tok/s'])
+                before = w.canvas.find_all()
+                snap = w.hud_snapshot()
+                snap['turn']['speed_value'] = '41.2'
+                w._draw_composer_strip(w.composer_strip, snap)
+                self.assertEqual(before, w.canvas.find_all())
+                self.assertEqual(painted(), ['41.2 tok/s'])
                 w.hover = True
                 w.draw()
                 self.assertEqual(painted(), ['-- tok/s'])
@@ -175,6 +209,18 @@ class ComposerWindowTests(unittest.TestCase):
                 w.button_actions['collapse']()
                 w.accept_frames(self.frame(440))
                 self.assertIn('累计 —', painted())
+                snap = w.hud_snapshot()
+                note = '更新失败，沿用缓存 · 128 条待定价 · 用量记录不完整 · 未记速度按标准档' * 3
+                snap['cost'] = dict(turn='¥37.28', session='¥123,456,789.99（部分）', fx_date='2026-11-27', note=note)
+                with patch.object(w, 'hud_snapshot', return_value=snap):
+                    w.set_panel_open(True)
+                    for scale in (.75, 1, 1.5):
+                        w.set_scale(scale)
+                        item = next(i for i in w.canvas.find_all()
+                                    if w.canvas.type(i) == 'text' and w.canvas.itemcget(i,'text') == note)
+                        box = w.canvas.bbox(item)
+                        self.assertLessEqual(box[2], w.width)
+                        self.assertLessEqual(box[3], w.height-round(8*w.render_scale))
                 w.accept_frames(self.frame(55))
                 self.assertFalse(w.visible)
             finally:

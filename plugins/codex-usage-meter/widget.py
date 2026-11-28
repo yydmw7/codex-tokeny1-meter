@@ -11,7 +11,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from accounts import AccountBoundary, snapshot
+from accounts import AccountBoundary, snapshot, windows as quota_windows
 from catalog import CatalogRefresh, read_catalog
 from composer import ComposerStrip, composer_inks, free_composer_slot
 from costs import estimate
@@ -124,6 +124,8 @@ class RuntimeEngine:
         self.today = 0
         self.windows = []
         self.official_at = None
+        self.last_quota_observation = None
+        self.quota_caption = '本地快照'
         self.tail = None
         self.current_turn = None
         self.last_exact = None
@@ -653,13 +655,18 @@ class RuntimeEngine:
             self.cost_key = key
 
     def refresh_official(self):
-        value = (
-            snapshot(self.tail.rate_limits, self.tail.rate_limits_at, self.account_boundary.not_before, time.time())
-            if self.tail
-            else None
-        )
+        now = time.time()
+        if self.tail:
+            raw, at = self.tail.rate_limits, self.tail.rate_limits_at
+            if (at is not None and self.account_boundary.not_before <= at <= now+5 and quota_windows(raw)
+                    and (not self.last_quota_observation or at >= self.last_quota_observation[1])):
+                self.last_quota_observation = (raw, at)
+        raw, at = self.last_quota_observation or (None, None)
+        value = snapshot(raw, at, self.account_boundary.not_before, now, allow_last_observation=True)
         self.windows = value['limits'][0]['windows'] if value else []
         self.official_at = value['observed_at'] if value else None
+        self.quota_caption = ('上次记录 ' + time.strftime('%m-%d %H:%M', time.localtime(at))
+                              if value and now-at > 600 else '本地快照')
 
     def reset_account(self):
         self.epoch += 1
@@ -680,6 +687,8 @@ class RuntimeEngine:
         self.exact = None
         self.windows = []
         self.official_at = None
+        self.last_quota_observation = None
+        self.quota_caption = '本地快照'
         self.error = None
         self.loading = True
         self.route_status = '登录状态变化 · 正在重新识别'
@@ -690,14 +699,33 @@ class RuntimeEngine:
         self.catalog_busy = False
         self.start_catalog_refresh()
 
+    def accept_ipc(self, value):
+        previous = self.ipc
+        self.ipc = value
+        if not self.follow or not self.confirmed_thread:
+            return
+        old_ids = set(previous['ids']) if previous['connected'] else set()
+        ids = set(value['ids']) if value['connected'] else set()
+        if old_ids == ids or ids == {self.confirmed_thread}:
+            return
+        # A verified window title still identifies this chat across an IPC reconnect.
+        if (not ids or self.confirmed_thread in ids) and self.host:
+            visible, _ = resolve_thread(self.host, self.sessions, {})
+            if visible == self.confirmed_thread:
+                return
+        self.confirmed_thread = None
+        self.loading = True
+
     def pump_queue(self):
         # Bound routing backlog so window matching follows the newest observation.
         frames = None
+        changed = False
         for _ in range(100):
             try:
                 kind, value = self.q.get_nowait()
             except queue.Empty:
                 break
+            changed = True
             if kind == 'catalog_event':
                 cache, kind, value = value
                 if cache is not self.catalog_cache:
@@ -741,9 +769,7 @@ class RuntimeEngine:
                     else:
                         self.sessions.append(dict(id=ident, name=name, files=[]))
             elif kind == 'ipc':
-                self.ipc = value
-                if self.follow and (not value.get('ids') or value['ids'] != [self.load_target]):
-                    self.loading = True
+                self.accept_ipc(value)
             elif kind == 'loaded':
                 generation, ident, tail = value
                 if generation == self.epoch:
@@ -781,7 +807,8 @@ class RuntimeEngine:
                 self.official_at = value.get('observed_at')
         if frames is not None:
             self.accept_frames(frames)
-        self.draw()
+        if changed:
+            self.draw()
 
     def hud_snapshot(self):
         return build_hud_snapshot(
@@ -799,6 +826,7 @@ class RuntimeEngine:
             recent=self.recent,
             total=self.total,
             windows=self.windows,
+            quota_caption=self.quota_caption,
             cost=self.cost if self.tail else None,
         )
 
@@ -1000,6 +1028,9 @@ class Widget(RuntimeEngine):
         )
         self.canvas = ScaledCanvas(self.root, bg=KEY, highlightthickness=0, borderwidth=0)
         self.canvas.pack(fill='both', expand=True)
+        # An unmapped canvas measures wrapped text with the same Tk renderer.
+        self._measure_canvas = tk.Canvas(self.root)
+        self._measure_text = self._measure_canvas.create_text(0, 0, anchor='nw')
         self._press_origin = None
         self._pressed_button = None
         self._drag_moved = False
@@ -1215,7 +1246,12 @@ class Widget(RuntimeEngine):
                 if self.panel_open != hover:
                     self.panel_open = hover
                     changed = True
-            if self.skin == 'transparent' and (not self.composer_strip or self.panel_open) and time.monotonic() - self.color_sample_at >= 1:
+            if self.skin == 'transparent' and self.composer_strip and self.panel_open:
+                theme = palette(self.composer_background)
+                if self.themes['header'] != theme:
+                    self.themes = dict.fromkeys(self.themes, theme)
+                    changed = True
+            elif self.skin == 'transparent' and not self.composer_strip and time.monotonic() - self.color_sample_at >= 1:
                 self.color_sample_at = time.monotonic()
                 valid = 0
                 self.sample_count = 0
@@ -1228,7 +1264,7 @@ class Widget(RuntimeEngine):
                     )
                 for name, (top, bottom) in bands.items():
                     top, bottom = round(top * self.render_scale), round(bottom * self.render_scale)
-                    colors = self.desktop_colors.sample(sample_points(x, y, self.width, top, bottom), allowed)
+                    colors = self.desktop_colors.sample(sample_points(x-7, y, self.width+14, top, bottom), allowed)
                     self.sample_count += len(colors)
                     bg = background_color(colors)
                     if bg:
@@ -1299,25 +1335,39 @@ class Widget(RuntimeEngine):
         speed = snap['turn']['speed_value'] + ' tok/s'
         total = '累计 ' + snap['session']['total_text'] if strip.logical_width == strip.wide else ''
         bg = self.composer_background
-        paint = ('composer', speed, total, strip.logical_width, strip.scale, bg)
-        if paint == getattr(self, 'last_paint', None):
+        paint = ('composer', strip.logical_width, strip.scale, bg, speed, total)
+        previous = getattr(self, 'last_paint', None)
+        if paint == previous:
             return
-        self.canvas.delete('all')
-        self.motion_items = []
-        self.update_motion()
         w, h = strip.logical_width, strip.height
         font = ('Segoe UI', -13)
         physical_font = (font[0], -round(13*strip.scale))
         speed_width = self.root.tk.call('font', 'measure', physical_font, speed) / strip.scale
         total_width = self.root.tk.call('font', 'measure', physical_font, total) / strip.scale
         speed_x, total_x = strip.text_positions(speed_width, total_width)
+        if previous and previous[:4] == paint[:4]:
+            for tag, label, pos in (('composer-speed', speed, speed_x), ('composer-total', total, total_x)):
+                if label:
+                    self.canvas.itemconfigure(tag, text=label)
+                    self.canvas.coords(tag, round(pos*strip.scale), round(h/2*strip.scale))
+            self.last_paint = paint
+            return
+        self.canvas.delete('all')
+        self.motion_items = []
+        self.update_motion()
         primary, secondary = composer_inks(bg)
         hit = ('button-expand',)
         self.canvas.create_rectangle(0, 0, w, h, fill=bg, outline='', tags=hit)
-        self.canvas.create_text(speed_x, h/2, text=speed, font=font, fill=primary, anchor='w', tags=hit)
+        self.canvas.create_text(speed_x, h/2, text=speed, font=font, fill=primary, anchor='w', tags=hit+('composer-speed',))
         if total:
-            self.canvas.create_text(total_x, h/2, text=total, font=font, fill=secondary, anchor='w', tags=hit)
+            self.canvas.create_text(total_x, h/2, text=total, font=font, fill=secondary, anchor='w', tags=hit+('composer-total',))
         self.last_paint = paint
+
+    def _text_height(self, value, size, width, bold=False):
+        self._measure_canvas.itemconfigure(self._measure_text, text=value, width=width-4,
+                                           font=('Microsoft YaHei UI', -size, 'bold' if bold else 'normal'))
+        box = self._measure_canvas.bbox(self._measure_text)
+        return box[3]-box[1]+2 if box else 0
 
     def draw(self):
         snap = self.hud_snapshot()
@@ -1354,7 +1404,19 @@ class Widget(RuntimeEngine):
             )
         self.logical_width = 236 if minimal else 326
         self.feedback_height = 38 if feedback else 0
-        base_height = 100 if minimal else (120 if compact_view else 314 + 24 * len(windows))
+        self.detail_heading_height = 0
+        base_height = 100 if minimal else 120
+        if full:
+            available = self.logical_width - 32
+            title = snap['header']['full_title']
+            model = snap['header']['model']
+            self.detail_heading = f'{title} · {model}' if model else title
+            self.detail_heading_height = self._text_height(self.detail_heading, 11, available, bold=True) + 4
+            cost = snap['cost']
+            self.amount_height = max(16, self._text_height('本轮  '+cost['turn'], 12, available//2-6),
+                                     self._text_height('本对话  '+cost['session'], 12, available//2-6))
+            note_height = max(14, self._text_height(cost['note'], 10, available))
+            base_height = 236 + 24*len(windows) + self.detail_heading_height + 17 + self.amount_height + 2 + 14 + note_height + 14
         self.logical_height = base_height + self.feedback_height
         self.render_scale = effective_scale(self.scale, self.logical_width, self.logical_height, self.host)
         if strip:
@@ -1384,9 +1446,11 @@ class Widget(RuntimeEngine):
             feedback,
             usage,
             quota,
+            snap['quota_caption'],
             tuple(snap['cost'].get(k) for k in ('turn', 'session', 'fx_date', 'note')),
             snap['header']['model'],
             snap['header']['chat_title'],
+            snap['header']['full_title'],
             snap['turn']['duration_text'],
             snap['turn']['reasoning_badge'],
             snap['session']['cache_hit_text'],
@@ -1405,15 +1469,16 @@ class Widget(RuntimeEngine):
         self.canvas.delete('all')
         self.motion_items = []
         self.motion_colors = ()
-        if not self.transparent_body:
+        if not self.transparent_body or full:
             border = self.themes['header'].get('border', self.themes['header']['dim'])
-            self.canvas.create_rectangle(0, 0, self.logical_width - 1, self.logical_height - 1, outline=border, width=1)
+            self.canvas.create_rectangle(0, 0, self.logical_width-1, self.logical_height-1, outline=border,
+                                         fill=self.themes['header']['bg'] if self.transparent_body else '', width=1)
         if not strip:
             self.draw_drag_handle()
         self.draw_heading(status, snap, minimal)
         self.draw_readout(speed, average, snap, minimal)
         if feedback:
-            y = 96 if minimal else 116
+            y = (96 if minimal else 116) + self.detail_heading_height
             ink = self.themes['speed']
             action_tag = 'button-retry' if snap['feedback']['action'] != 'choose' else 'button-chat'
             self.canvas.create_rectangle(
@@ -1461,6 +1526,8 @@ class Widget(RuntimeEngine):
             self.motion_items.append(item)
         if minimal and self.hover:
             self.text(48, 8, status, 10, ink['muted'])
+        elif self.detail_heading_height:
+            self.text(16, 28, self.detail_heading, 11, ink['fg'], bold=True, width=w-32)
         elif not minimal:
             title = snap['header']['chat_title']
             model = snap['header']['model']
@@ -1471,10 +1538,11 @@ class Widget(RuntimeEngine):
         ink = self.themes['speed']
         w = self.logical_width
         top, step = (30, 5) if minimal else (36, 6)
+        top += self.detail_heading_height
         step = max(1, min(step, (w - 82) // digit_cells(value)))
         end = digits(self.canvas, 16, top, value, step, ink['fg'])
         self.text(end + 4, top + 7 * step + 1, 'tok/s', 12, ink['muted'], anchor='sw', mono=True)
-        y = 74 if minimal else 90
+        y = (74 if minimal else 90) + self.detail_heading_height
         self.text(16, y, '近 2 轮均速', 11, ink['muted'])
         self.text(
             w - 28,
@@ -1488,7 +1556,7 @@ class Widget(RuntimeEngine):
 
     def draw_usage(self, values, quota, snap):
         usage, ink = self.themes['usage'], self.themes['quota']
-        w, dy = self.logical_width, self.feedback_height
+        w, dy = self.logical_width, self.feedback_height + self.detail_heading_height
         self.canvas.create_line(16, 114 + dy, w - 16, 114 + dy, fill=usage['dim'])
         # Section 1: Current Turn vs Session Cumulative cleanly separated
         self.text(16, 122 + dy, '本轮输出', 11, usage['muted'])
@@ -1503,8 +1571,7 @@ class Widget(RuntimeEngine):
         self.text(16, 184 + dy, f'总输入 {values[2]}  ·  缓存 {values[3]}', 10, usage['faint'])
         self.canvas.create_line(16, 204 + dy, w - 16, 204 + dy, fill=ink['dim'])
         self.text(16, 214 + dy, '账户额度', 11, ink['muted'])
-        if not quota:
-            self.text(w - 28, 214 + dy, '等待快照' if self.loading else '暂无快照', 11, ink['muted'], anchor='ne')
+        self.text(w - 28, 214 + dy, snap['quota_caption'] if quota else snap['quota_empty_text'], 11, ink['muted'], anchor='ne')
         for i, q in enumerate(snap['quotas']):
             y = 235 + dy + 24 * i
             bar_color = ink.get(
@@ -1520,12 +1587,13 @@ class Widget(RuntimeEngine):
         cost = snap['cost']
         y = 236 + dy + 24 * len(quota)
         self.text(16, y, '费用估算 · 人民币', 11, ink['muted'])
-        self.text(16, y+17, '本轮  ' + cost['turn'], 12, ink['fg'])
-        self.text(col2, y+17, '本对话  ' + cost['session'], 12, ink['fg'])
+        self.text(16, y+17, '本轮  ' + cost['turn'], 12, ink['fg'], width=(w-32)//2-6)
+        self.text(col2, y+17, '本对话  ' + cost['session'], 12, ink['fg'], width=(w-32)//2-6)
         basis = 'Codex 企业公开价 · ' + ('汇率 ' + cost['fx_date'] if cost['fx_date'] else '等待汇率')
-        self.text(16, y+36, basis, 10, ink['muted'])
+        basis_y = y+17+self.amount_height+2
+        self.text(16, basis_y, basis, 10, ink['muted'])
         if cost['note']:
-            self.text(16, y+50, cost['note'], 10, ink['muted'], width=w-32)
+            self.text(16, basis_y+14, cost['note'], 10, ink['muted'], width=w-32)
 
     def drag_start(self, event):
         tags = self.canvas.gettags('current')
