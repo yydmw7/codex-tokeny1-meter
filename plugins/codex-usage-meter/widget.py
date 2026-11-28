@@ -36,6 +36,7 @@ from pixel import CARD, FG, LINE, digit_cells, digits
 from placement import OverlayPlacement
 from pricing import PriceCatalog
 from rate_filter import StableRate
+from round_history import RoundBrowser
 from routing import IPCMonitor, chat_document_title, current_title_matches, needs_chat_selection, resolve_thread
 from sizing import ScaledCanvas, effective_scale, normalize_scale
 from skins import (
@@ -94,6 +95,7 @@ class RuntimeEngine:
         self.fetch_prices = False
         self.cost_key = self.cost = None
         self.cost_scope = None
+        self.round_browser = RoundBrowser()
         self.pin = prefs['pin']
         self.scale = prefs['scale']
         self.render_scale = self.scale
@@ -315,6 +317,7 @@ class RuntimeEngine:
         candidate = next((s for s in self.sessions if s['id'] == ident), None)
         if ident != self.thread:
             self.cost_scope = None
+            self.round_browser = RoundBrowser()
             self.last_composer_reading = None
             self.reconnecting_thread = None
             self.composer_dots_started = None
@@ -714,7 +717,13 @@ class RuntimeEngine:
 
     def toggle_cost_detail(self, scope):
         self.cost_scope = None if self.cost_scope == scope else scope
+        self.round_browser = RoundBrowser()
         self.draw()
+
+    def navigate_cost_rounds(self, action):
+        if self.cost_scope == 'session' and self.cost and not self.loading:
+            self.round_browser.navigate(action.removeprefix('cost-round-'), self.cost.get('rounds', ()))
+            self.draw()
 
     def refresh_official(self):
         now = time.time()
@@ -758,6 +767,7 @@ class RuntimeEngine:
         self.route_status = '登录状态变化 · 正在重新识别'
         self.cost_key = self.cost = None
         self.cost_scope = None
+        self.round_browser = RoundBrowser()
         self.ipc = {'connected': False, 'ids': []}
         self.notice = None
         self.catalog_cache = CatalogRefresh(self.meter.home)
@@ -941,6 +951,10 @@ class RuntimeEngine:
         return snap
 
     def build_status_payload(self, geometry_str=''):
+        # Keep full questions in memory. The periodic status files only need aggregate usage.
+        cost_status = None
+        if self.cost and self.tail and not self.loading:
+            cost_status = {k: v for k, v in self.cost.items() if k != 'rounds'}
         return {
             'pid': os.getpid(),
             'thread_id': self.thread,
@@ -950,7 +964,7 @@ class RuntimeEngine:
             'view_mode': getattr(self, 'view_mode', 'auto'),
             'hover_opens_panel': self.hover_opens_panel,
             'panel_open': self.panel_open or self.view_mode == 'expanded',
-            'estimated_cost_cny': self.cost if self.tail and not self.loading else None,
+            'estimated_cost_cny': cost_status,
             'composer_strip': (
                 {'x': self.composer_strip.x, 'y': self.composer_strip.y,
                  'size': self.composer_strip.size, 'show_total': self.composer_strip.logical_width == ComposerStrip.wide}
@@ -1541,7 +1555,7 @@ class Widget(RuntimeEngine):
             self.amount_height = max(18, *(self._text_height(text, 12, available//2-6)
                                           for _, text in cost_buttons(cost, self.cost_scope)))
             self.cost_detail = cost_detail_layout(cost, self.cost_scope, available,
-                                                 lambda text, space: self._text_height(text, 11, space))
+                                                 lambda text, space: self._text_height(text, 11, space), self.round_browser)
             note_height = max(14, self._text_height(cost['note'], 10, available))
             base_height = 236 + 24*len(windows) + self.detail_heading_height + 17 + self.amount_height + 2 + self.cost_detail.height + 14 + note_height + 14
         self.logical_height = base_height + self.feedback_height
@@ -1727,6 +1741,16 @@ class Widget(RuntimeEngine):
         basis_y = y+17+self.amount_height+2
         if self.cost_detail.height:
             line_y = basis_y + 3
+            for cell in self.cost_detail.round_cells:
+                x, top = 16+cell.x, line_y+cell.y
+                tags = ('button-' + cell.action,) if cell.action else ()
+                if cell.action:
+                    fill = ink['dim'] if self.hover_button == cell.action else ink['bg']
+                    self.canvas.create_rectangle(x, top, x+cell.width, top+cell.height, fill=fill, outline='', tags=tags)
+                self.text(x+cell.width-4 if cell.right else x+4, top+2, cell.text, 11, ink[cell.tone],
+                          anchor='ne' if cell.right else 'nw', justify='right' if cell.right else 'left',
+                          width=cell.width-8, tags=tags)
+            line_y += self.cost_detail.round_height
             for i, (row, height) in enumerate(self.cost_detail.rows):
                 x = 16
                 for j, (text, col) in enumerate(zip(row, self.cost_detail.widths)):
@@ -1824,7 +1848,11 @@ class Widget(RuntimeEngine):
             if self._pressed_button and not self._drag_moved and distance < max(4, round(5*self.render_scale)):
                 hits = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
                 if hits and 'button-' + self._pressed_button in self.canvas.gettags(hits[-1]):
-                    click = self.button_actions.get(self._pressed_button)
+                    action = self._pressed_button
+                    if action.startswith('cost-round-'):
+                        click = lambda: self.navigate_cost_rounds(action)
+                    else:
+                        click = self.button_actions.get(action)
             elif (not self._pressed_button and not self.resize_state and not self._drag_moved
                   and distance < max(4, round(5*self.render_scale)) and self.view_mode == 'floating' and not self.panel_open):
                 click = self.button_actions.get('expand')

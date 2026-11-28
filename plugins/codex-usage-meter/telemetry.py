@@ -18,6 +18,44 @@ from costs import price_identity
 FIELDS=('input_tokens','cached_input_tokens','cache_write_input_tokens','output_tokens','reasoning_output_tokens','total_tokens')
 
 
+def _user_question(content, kinds=()):
+    """Extract user-authored text from both desktop message forms without logging attachment data."""
+    pieces = []
+    attachment = False
+    for i, part in enumerate(content):
+        if not isinstance(part, dict):
+            continue
+        if i < len(kinds) and isinstance(kinds[i], str) and not kinds[i].startswith('user.'):
+            continue
+        kind = part.get('type')
+        if kind in ('input_image', 'image', 'local_image', 'input_file'):
+            attachment = True
+            continue
+        if kind not in ('text', 'input_text') or not isinstance(part.get('text'), str):
+            continue
+        text = part['text'].strip()
+        if text.startswith(('<environment_context>', '<external_codex_apps_', '<subagent_notification>', '<turn_aborted>')):
+            continue
+        if text == '</image>' or re.fullmatch(r'<image\b[^>]*>', text):
+            continue
+        if text.startswith('# Files mentioned by the user:'):
+            attachment = True
+            parts = re.split(r'(?m)^## My request:[ \t]*(?:\r?\n|$)', text, maxsplit=1)
+            text = parts[1].strip() if len(parts) == 2 else ''
+        if text.startswith('<send_user_message_question_reply>'):
+            raw = text.removeprefix('<send_user_message_question_reply>').removesuffix('</send_user_message_question_reply>').strip()
+            try:
+                replies = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(replies, list):
+                pieces.extend(r['answer'].strip() for r in replies if isinstance(r, dict) and isinstance(r.get('answer'), str) and r['answer'].strip())
+            continue
+        if text:
+            pieces.append(text)
+    return ' '.join(' '.join(pieces).split()) or ('已发送附件' if attachment else '')
+
+
 def timestamp(raw):
     try:return datetime.fromisoformat(raw.replace('Z','+00:00')).timestamp()
     except (AttributeError,ValueError,OverflowError):return None
@@ -73,7 +111,26 @@ class SessionTelemetry:
                                          'rejected_usage':False,'request_times':[],'reported_usage':None,'reported_at':None,
                                          'fallback_complete':True,'fallback_observed':False,'elapsed_anchor':None,
                                          'revision':0,'performance_cache':None,'completion_conflict':False,
-                                         'price_contexts':[], 'price_requests':{}, 'price_fallback':[]})
+                                         'price_contexts':[], 'price_requests':{}, 'price_fallback':[], 'questions':{}})
+
+    def _remember_question(self, p, content, at, context_turn):
+        meta = p.get('internal_chat_message_metadata_passthrough')
+        meta = meta if isinstance(meta, dict) else {}
+        explicit = p.get('turn_id') or meta.get('turn_id')
+        ident = explicit or context_turn or (self.turn if self.active else None)
+        if not ident:
+            return
+        row = self.turns.get(ident)
+        if not explicit and row and row['end'] is not None and (at is None or at > row['end']):
+            return
+        kinds = meta.get('content_item_kinds')
+        question = _user_question(content, kinds if isinstance(kinds, list) else ())
+        if question:
+            questions = self._turn(ident)['questions']
+            when = at if at is not None else float('inf')
+            if question not in questions or when < questions[question]:
+                questions[question] = when
+                self.price_revision += 1
 
     def _touch(self,row):
         row['revision']+=1;row['performance_cache']=None
@@ -211,7 +268,9 @@ class SessionTelemetry:
         p=obj.get('payload') or {};typ=obj.get('type');at=timestamp(obj.get('timestamp'))
         if p.get('thread_id') and p['thread_id']!=self.session:return
         if typ=='response_item' and p.get('role')=='user':
-            prompt='\n'.join(c.get('text','') for c in p.get('content',[]) if c.get('type') in ('input_text','text'))
+            content = p.get('content') or []
+            self._remember_question(p, content, at, context_turn)
+            prompt='\n'.join(c['text'] for c in content if isinstance(c,dict) and c.get('type') in ('input_text','text') and isinstance(c.get('text'),str))
             if prompt.startswith('<send_user_message_question_reply>'):
                 match=re.search(r'"answer"\s*:\s*"([^"]+)"',prompt)
                 if match:prompt=match.group(1)
@@ -223,6 +282,17 @@ class SessionTelemetry:
             return
         if typ=='event_msg':
             kind=p.get('type');ident=p.get('turn_id') or context_turn or self.turn or 'unknown'
+            if kind == 'user_message':
+                parts = [dict(type='text', text=p.get('message', ''))]
+                if p.get('images') or p.get('local_images'):
+                    parts.append(dict(type='input_image'))
+                self._remember_question(p, parts, at, context_turn)
+                return
+            if kind == 'item_completed':
+                item = p.get('item') or {}
+                if item.get('type') in ('UserMessage', 'userMessage', 'user_message'):
+                    self._remember_question(p, item.get('content') or [], at, context_turn)
+                return
             if kind == 'thread_settings_applied':
                 settings = p.get('thread_settings')
                 if isinstance(settings, dict) and at is not None:

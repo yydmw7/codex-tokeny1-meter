@@ -641,8 +641,11 @@ class QtHUDWindow(QWidget, RuntimeEngine):
     def _cost_detail(self, cost, width):
         metrics = QFontMetricsF(self._font(10.5))
         def measure(text, space):
-            return math.ceil(metrics.boundingRect(QRectF(0, 0, space, 100000), WRAPPED_TEXT, text).height())
-        return cost_detail_layout(cost, self.cost_scope, width-32, measure)
+            box = QRectF(0, 0, space, 100000)
+            anywhere = metrics.boundingRect(box, WRAPPED_TEXT, text)
+            words = metrics.boundingRect(box, Qt.TextWordWrap, text)
+            return math.ceil(max(anywhere.height(), words.height() if words.width() <= space else 0))
+        return cost_detail_layout(cost, self.cost_scope, width-32, measure, self.round_browser)
 
     def _detail_layout(self, snap, width, breakdown=None):
         def text_height(font, text, space, minimum):
@@ -1117,7 +1120,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def mouseDoubleClickEvent(self, event):
         action, _, _ = self._hit_test(self._logical_pos(event.position()))
-        if event.button() == Qt.LeftButton and action in ('cost-turn', 'cost-session'):
+        if event.button() == Qt.LeftButton and action and action.startswith('cost-') and action != 'cost-note':
             self.mousePressEvent(event)
             return
         if event.button() == Qt.LeftButton and self._last_body_click:
@@ -1205,6 +1208,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.close(manual=True)
         elif action in ('cost-turn', 'cost-session'):
             self.toggle_cost_detail(action.removeprefix('cost-'))
+        elif action.startswith('cost-round-'):
+            self.navigate_cost_rounds(action)
         elif action == 'expand-pill':
             self._hold_pill = False
             self._expand_timer.stop()
@@ -1990,6 +1995,19 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         if breakdown.height:
             line_y = layout.detail_top + 3
             p.setFont(self._font(10.5))
+            for cell in breakdown.round_cells:
+                rect = QRectF(pad+cell.x, line_y+cell.y, cell.width, cell.height)
+                if cell.action:
+                    self._hit_regions.append((rect, cell.action, ''))
+                    if cell.action == self._hover_target:
+                        p.fillRect(rect, _qcolor(theme['accent'], 22))
+                align = Qt.AlignRight if cell.right else Qt.AlignLeft
+                p.setPen(QColor(theme[cell.tone]))
+                text_rect = rect.adjusted(4, 0, -4, 0)
+                words = QFontMetricsF(p.font()).boundingRect(text_rect, Qt.TextWordWrap, cell.text)
+                wrap = Qt.TextWordWrap if words.width() <= text_rect.width() else Qt.TextWrapAnywhere
+                p.drawText(text_rect, align | Qt.AlignVCenter | wrap, cell.text)
+            line_y += breakdown.round_height
             for i, (row, height) in enumerate(breakdown.rows):
                 x = pad
                 p.setPen(QColor(theme['muted'] if i == 0 else theme['fg']))

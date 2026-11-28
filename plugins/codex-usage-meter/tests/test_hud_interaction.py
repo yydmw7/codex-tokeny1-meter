@@ -120,6 +120,40 @@ class HUDInteractionTests(unittest.TestCase):
             self.assertIsNone(w.cost_scope)
             self.assertEqual(w.logical_height, collapsed)
 
+    def test_click_through_session_to_an_older_round_and_back(self):
+        w = self.w
+        w.set_hover_opens_panel(False)
+        w.loading = False
+        snap = w.hud_snapshot()
+        cats = [dict(tokens=17, amount='¥1.23') for _ in range(3)]
+        detail = dict(categories=cats, speeds=[], efforts=[])
+        rows = [dict(id=f'turn-{n}',number=n,amount='¥3.69',question=f'用户问题 {n}',categories=cats,
+                     speeds=[('fast','2')],efforts=['max']) for n in range(1,6)]
+        w.cost = snap['cost'] = dict(turn='¥3.69',session='¥18.45',fx_date='2026-11-27',note='',
+                                     breakdown=dict(turn=detail,session=detail),rounds=rows)
+        def click(key):
+            where = self.hit(key)
+            self.mouse(QEvent.MouseButtonPress, where)
+            self.mouse(QEvent.MouseButtonRelease, where)
+            w.repaint()
+        with patch.object(w, 'hud_snapshot', return_value=snap):
+            w._trigger_action('expand-pill')
+            self.finish_animation()
+            click('cost-session')
+            click('cost-round-open')
+            click('cost-round-older')
+            click('cost-round-pick-turn-1')
+            w.draw()
+            sheet = w._cost_detail(w.cost,w.logical_width)
+            self.assertEqual(w.round_browser.selected, 'turn-1')
+            self.assertIn('用户问题 1', [c.text for c in sheet.round_cells])
+            self.assertEqual([row[0][2] for row in sheet.rows[1:]], ['¥1.23']*3)
+            click('cost-round-list')
+            click('cost-round-newer')
+            click('cost-round-summary')
+            self.assertFalse(w.round_browser.opened)
+            self.assertEqual(w.cost_scope, 'session')
+
     def test_hover_polling_and_dynamic_content_always_return_to_same_pill(self):
         w = self.w
         for offset in ([2029, 879], [1240, 650], [20, 25], None):

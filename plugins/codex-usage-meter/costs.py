@@ -196,12 +196,15 @@ class _Scope:
 def estimate(tail, state):
     catalog, failed = state
     fx = catalog.get('fx', {}).get('data')
-    turn, session = _Scope(), _Scope()
+    session = _Scope()
+    turn_text, turn_detail = _Scope().display(fx)
+    rounds = []
     assumed = False
     accounted = [0, 0, 0]
     models = set()
     settings = _effective_history(tail.price_settings) if tail else []
     for ident, row in (tail.turns.items() if tail else ()):
+        turn = _Scope()
         observed = [0, 0, 0]
         canonical = row['requests']
         if canonical:
@@ -209,8 +212,10 @@ def estimate(tail, state):
         else:
             samples = iter(row['price_fallback'])
         contexts = _effective_history(row['price_contexts'])
-        scopes = (turn, session) if ident == tail.turn else (session,)
+        scopes = (turn, session)
         turn_efforts = set()
+        speeds = set()
+        first_usage = None
         for values, at, model, tier, effort, has_reasoning in samples:
             model, tier, effort = _sample_identity(model, tier, effort, at, contexts, settings)
             turn_efforts.add(effort)
@@ -219,6 +224,9 @@ def estimate(tail, state):
             assumed |= not bool(tier)
             tokens = count_tokens(values)
             quote = _quote(tokens, model, tier, at, catalog)
+            speeds.add((tier, str(quote.multiplier) if quote.multiplier is not None else None))
+            if at is not None and (first_usage is None or at < first_usage):
+                first_usage = at
             for scope in scopes:
                 scope.add(quote, tier, effort, values['reasoning_output_tokens'] if has_reasoning else None)
             for i, count in enumerate(tokens):
@@ -241,12 +249,40 @@ def estimate(tail, state):
                     group.timed_turns += 1
                     group.duration_ms += perf['duration_ms']
                     group.timed_output += perf['output_tokens']
+        amount, detail = turn.display(fx)
+        if ident == tail.turn:
+            turn_text, turn_detail = amount, detail
+        questions = row['questions']
+        stamp = row['start'] if row['start'] is not None else min(questions.values(), default=float('inf'))
+        if first_usage is not None:
+            stamp = min(stamp, first_usage)
+        if not speeds:
+            # Before the first request, show only settings in force for this turn.
+            event_times = [row['end'], row['start'], contexts[-1][0] if contexts else None, *questions.values()]
+            as_of = max((t for t in event_times if t is not None and t != float('inf')), default=0)
+            model, tier, effort = _sample_identity('', '', '', as_of, contexts, settings)
+            multiplier = _speed_multiplier(model, tier, as_of, catalog) if tier else None
+            speeds.add((tier, str(multiplier) if multiplier is not None else None))
+            turn_efforts.add(effort)
+        rounds.append((stamp, dict(id=ident, question=' · '.join(sorted(questions, key=questions.get)),
+                                   active=ident == tail.turn and tail.active,
+                                   amount=amount, categories=detail['categories'], efforts=sorted(turn_efforts),
+                                   premiums=detail['speeds'],
+                                   speeds=sorted(speeds, key=lambda value: (value[0], Decimal(value[1] or 0))))))
     if tail and tail.totals is not None:
         session.partial |= tuple(accounted) != count_tokens(tail.totals)
     if tail and tail.request_checkpoint:
         session.partial |= not covers_tokens(accounted, count_tokens(tail.request_checkpoint.total))
-    turn_text, turn_detail = turn.display(fx)
     session_text, session_detail = session.display(fx)
+    ordered_rounds = []
+    number = 0
+    for _, entry in sorted(rounds, key=itemgetter(0)):
+        if entry['id'] == 'unknown':
+            entry['number'] = None
+        else:
+            number += 1
+            entry['number'] = number
+        ordered_rounds.append(entry)
     detail = []
     if failed:
         if any(k in catalog for k in failed):
@@ -262,4 +298,4 @@ def estimate(tail, state):
     return dict(turn=turn_text, session=session_text, fx_date=fx['date'] if fx else None,
                 note=' · '.join(detail), models=sorted(models), unpriced=session.missing,
                 incomplete=bool(session.partial), assumed_standard=bool(assumed),
-                breakdown=dict(turn=turn_detail, session=session_detail))
+                breakdown=dict(turn=turn_detail, session=session_detail), round_count=number, rounds=ordered_rounds)

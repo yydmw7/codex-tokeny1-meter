@@ -9,6 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 from routing import needs_chat_selection
+from round_history import effort_name, round_layout, speed_name
 
 
 VIEW_MODES = {
@@ -470,6 +471,8 @@ class CostDetail:
     rows: tuple
     notes: tuple
     height: int
+    round_cells: tuple = ()
+    round_height: int = 0
 
 
 def cost_buttons(cost, scope):
@@ -477,7 +480,7 @@ def cost_buttons(cost, scope):
             for key, name in (('turn', '本轮'), ('session', '本对话'))]
 
 
-def cost_detail_layout(cost, scope, width, measure):
+def cost_detail_layout(cost, scope, width, measure, browser=None):
     """Both HUDs measure and paint these same rows using their own native fonts."""
     widths = (width // 4, width * 3 // 8, width - width // 4 - width * 3 // 8)
     if not scope:
@@ -485,6 +488,16 @@ def cost_detail_layout(cost, scope, width, measure):
     detail = cost.get('breakdown', {}).get(scope) or {}
     entries = detail.get('categories') or []
     cells, notes = [], []
+    round_cells, round_height = (), 0
+    if scope == 'session' and browser is not None and 'rounds' in cost:
+        rounds = cost['rounds']
+        round_cells, round_height = round_layout(rounds, cost.get('round_count', len(rounds)), browser, width, measure)
+        if browser.opened:
+            selected = browser.selection(rounds)
+            if not selected:
+                return CostDetail(widths, (), (), round_height+6, round_cells, round_height)
+            entries = selected['categories']
+            detail = dict(speeds=selected.get('premiums', ()), efforts=[])
     if not entries or all(entry['tokens'] is None for entry in entries):
         notes.append('等待用量记录')
     else:
@@ -492,13 +505,13 @@ def cost_detail_layout(cost, scope, width, measure):
         for label, entry in zip(('普通输入', '缓存命中', '输出'), entries):
             cells.append((label, f"{entry['tokens']:,}", entry['amount']))
         for speed in detail['speeds']:
-            tier = {'fast': '快速档', 'ultrafast': '超快速档'}.get(speed['tier'], speed['tier'])
+            tier = speed_name(speed['tier'])
             mult = f"×{speed['multiplier']}" if speed['multiplier'] else '倍率待定'
             surcharge = speed['surcharge']
             caption = '加价' if surcharge.startswith('待') else '已含加价 '
             notes.append(f"{tier} {mult} · {speed['records']} 笔 · {caption}{surcharge}")
         for effort in detail['efforts']:
-            name = {'xhigh': 'Extra High', 'extra_high': 'Extra High'}.get(effort['effort'], effort['effort'].title()) or '未记录'
+            name = effort_name(effort['effort'])
             output, reasoning = effort['output_tokens'], effort['reasoning_tokens']
             notes.append(f"思考档位 {name} · 输出 {output:,} token")
             if reasoning is None:
@@ -516,7 +529,8 @@ def cost_detail_layout(cost, scope, width, measure):
             notes.append('分项四舍五入到分，合计按原始精度计算。')
     rows = tuple((row, max(16, *(measure(text, w-4) + 2 for text, w in zip(row, widths)))) for row in cells)
     measured = tuple((text, max(15, measure(text, width-4) + 3)) for text in notes)
-    return CostDetail(widths, rows, measured, 8 + sum(h for _, h in rows) + sum(h for _, h in measured))
+    return CostDetail(widths, rows, measured, 8 + round_height + sum(h for _, h in rows) + sum(h for _, h in measured),
+                      round_cells, round_height)
 
 
 @dataclass(frozen=True)
