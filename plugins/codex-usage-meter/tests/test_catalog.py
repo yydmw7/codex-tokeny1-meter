@@ -54,7 +54,9 @@ class CatalogTests(unittest.TestCase):
                 c.execute('INSERT INTO threads VALUES(?,?,?,?)',(A,'sample topic',str(p),'pingg'))
             before=db.read_bytes();rows=read_catalog(home)
             self.assertEqual(rows[0]['id'],A);self.assertEqual(rows[0]['anchors'],['pingg'])
-            self.assertEqual([Path(v) for v in rows[0]['files']],[p]);self.assertEqual(before,db.read_bytes())
+            self.assertEqual(len(rows[0]['files']), 1)
+            self.assertTrue(p.samefile(rows[0]['files'][0]))
+            self.assertEqual(before, db.read_bytes())
             # A new row appears while the widget is already running.
             with closing(sqlite3.connect(db)) as c,c:c.execute('INSERT INTO threads VALUES(?,?,?,?)',(B,'sample topic',str(home/'sessions/later.jsonl'),'ping'))
             self.assertEqual({s['id'] for s in read_catalog(home,rows)},{A,B})
