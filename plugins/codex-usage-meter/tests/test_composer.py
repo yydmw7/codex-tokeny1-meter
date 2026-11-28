@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from composer import ComposerStrip, free_composer_slot
+from composer import ComposerStrip, composer_inks, free_composer_slot
 from placement import OverlayPlacement
 
 
@@ -17,6 +17,10 @@ def controls(left=260, right=700, top=730, height=28):
 
 
 class ComposerLayoutTests(unittest.TestCase):
+    def test_strip_ink_matches_the_sampled_dark_toolbar_and_adapts_to_light(self):
+        self.assertEqual(composer_inks('#2e2e2e'), ('#fcfcfc', '#949494', '#3e3e3e', '#9c9c9c'))
+        self.assertEqual(composer_inks('#ffffff')[0], '#0d0d0d')
+
     def test_occupied_buttons_split_the_slot_and_an_ambiguous_pair_is_rejected(self):
         row = controls()
         blocked = [{'role': 'occupied', 'bounds': [300, 731, 425, 755]},
@@ -34,7 +38,7 @@ class ComposerLayoutTests(unittest.TestCase):
                 with self.subTest(factor=factor, gap=gap):
                     slot = tuple(round(n*factor) for n in (-900, 720, -900+gap, 748))
                     frame = dict(x=-2400, y=-200, width=3000, height=2050, work=[-2400,-200,600,1850], composer_slot=slot)
-                    strip = ComposerStrip.fit(frame, 1)
+                    strip = ComposerStrip.fit(frame)
                     if expected is None:
                         self.assertIsNone(strip)
                         continue
@@ -46,12 +50,48 @@ class ComposerLayoutTests(unittest.TestCase):
                     self.assertEqual(y+450, slot[1])
                     self.assertTrue(strip.contains_anchor(strip.x+1, strip.row_top))
 
+    def test_native_context_ring_can_turn_a_marginal_gap_into_speed_only(self):
+        row = controls(100, 333)
+        frame = dict(x=0, y=0, width=800, height=800, work=[0,0,800,800])
+        frame['composer_slot'] = free_composer_slot(row)
+        self.assertEqual(ComposerStrip.fit(frame).logical_width, ComposerStrip.wide)
+        row.append({'role': 'occupied', 'bounds': [307, 735, 328, 756]})
+        frame['composer_slot'] = free_composer_slot(row)
+        strip = ComposerStrip.fit(frame)
+        self.assertEqual(strip.logical_width, ComposerStrip.narrow)
+        self.assertLess(strip.x + strip.size[0], 307)
+
 
 class ComposerWindowTests(unittest.TestCase):
     def frame(self, gap):
         frame = dict(hwnd=77, pid=22, is_codex=True, x=-4400, y=0, width=1100, height=800,
                      work=[-4400,0,-3300,800], composer_controls=controls(-4140,-4140+gap))
         return dict(targets=1, foreground_pid=22, foreground_hwnd=77, frames=[frame])
+
+    @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
+    def test_native_strip_keeps_the_toolbar_surface_and_uses_neutral_text_on_both_themes(self):
+        from types import SimpleNamespace
+        from PySide6.QtGui import QColor, QImage, QPainter
+        from PySide6.QtWidgets import QApplication
+        from hud_qt import QtHUDWindow
+        app = QApplication.instance() or QApplication([])
+        strip = ComposerStrip.fit(dict(x=0, y=0, width=500, height=100, composer_slot=(20,60,460,88)))
+        snap = dict(turn={'speed_value':'38.6'}, session={'total_text':'1.24M'}, header={'pulse':False})
+        for bg in ('#2e2e2e', '#fafafa'):
+            sample = QImage(*strip.size, QImage.Format_RGB32)
+            sample.fill(QColor(bg))
+            p = QPainter(sample)
+            p.setRenderHint(QPainter.Antialiasing)
+            try:
+                QtHUDWindow._paint_composer_strip(SimpleNamespace(composer_strip=strip, composer_background=bg),
+                                                  p, *strip.size, snap)
+            finally:
+                p.end()
+            ink = {sample.pixelColor(x,y).name() for x in range(sample.width()) for y in range(sample.height())}
+            primary, secondary, _, stroke = composer_inks(bg)
+            self.assertTrue({primary, secondary, stroke}.issubset(ink))
+            self.assertTrue(all(sample.pixelColor(x,0).name() == bg for x in range(sample.width())))
+            self.assertTrue(all(sample.pixelColor(0,y).name() == bg for y in range(sample.height())))
 
     @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
     def test_screen_mapping_translates_the_row_with_the_host_on_a_scaled_left_monitor(self):
@@ -63,9 +103,9 @@ class ComposerWindowTests(unittest.TestCase):
                      composer_slot=(-1470, 990, -1020, 1032))
         mapped = _qt_host_frame(frame, [screen])
         self.assertEqual(mapped['composer_slot'], (-1620, 660, -1320, 688))
-        strip = ComposerStrip.fit(mapped, 1)
+        strip = ComposerStrip.fit(mapped)
         self.assertEqual(strip.size, (212, 24))
-        self.assertEqual((strip.x, strip.y), (-1576, 662))
+        self.assertEqual((strip.x, strip.y), (-1536, 662))
 
     @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
     def test_qt_changes_width_hides_recovers_and_restores_the_manual_float(self):

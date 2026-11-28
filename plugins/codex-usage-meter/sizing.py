@@ -55,6 +55,12 @@ class ScaledCanvas(tk.Canvas):
     def create_rectangle(self,*coords,**options):
         return super().create_rectangle(*self._coords(coords),**self._width(options))
 
+    def create_oval(self,*coords,**options):
+        return super().create_oval(*self._coords(coords),**self._width(options))
+
+    def create_arc(self,*coords,**options):
+        return super().create_arc(*self._coords(coords),**self._width(options))
+
     def create_line(self,*coords,**options):
         return super().create_line(*self._coords(coords),**self._width(options))
 

@@ -13,7 +13,7 @@ from tkinter import ttk
 
 from accounts import AccountBoundary, snapshot
 from catalog import CatalogRefresh, read_catalog
-from composer import ComposerStrip, free_composer_slot
+from composer import ComposerStrip, composer_inks, free_composer_slot
 from hud_model import (
     VIEW_MODES,
     build_hud_snapshot,
@@ -141,6 +141,7 @@ class RuntimeEngine:
         self.ipc = {'connected': False, 'ids': []}
         self.host = None
         self.composer_strip = None
+        self.composer_background = '#2e2e2e'
         self.app_active = False
         self.route_source = '等待窗口'
         self.error = None
@@ -370,7 +371,7 @@ class RuntimeEngine:
         return self.placement.position(frame, width, height)
 
     def refresh_composer_strip(self):
-        self.composer_strip = (ComposerStrip.fit(self.host, self.scale)
+        self.composer_strip = (ComposerStrip.fit(self.host)
                                if self.host and self.host.get('composer_slot') and self.view_mode == 'auto' else None)
 
     def capture_loop(self):
@@ -487,6 +488,12 @@ class RuntimeEngine:
         frame = active[0]
         if 'composer_controls' in frame:
             frame = dict(frame, composer_slot=free_composer_slot(frame['composer_controls']))
+            if frame['composer_slot'] and self.view_mode == 'auto':
+                left, top, right, bottom = frame['composer_slot']
+                points = sample_points(left, top, right-left, 0, bottom-top)
+                background = background_color(self.desktop_colors.sample(points, {frame['hwnd']}))
+                if background:
+                    self.composer_background = background
         frame = self._ui_frame(frame)
         if self.host and self.host.get('hwnd') != frame.get('hwnd'):
             self.drag_end()
@@ -1162,7 +1169,7 @@ class Widget(RuntimeEngine):
             if hover != self.hover:
                 self.hover = hover
                 changed = True
-            if self.skin == 'transparent' and time.monotonic() - self.color_sample_at >= 1:
+            if self.skin == 'transparent' and (not self.composer_strip or self.hover) and time.monotonic() - self.color_sample_at >= 1:
                 self.color_sample_at = time.monotonic()
                 valid = 0
                 self.sample_count = 0
@@ -1244,22 +1251,29 @@ class Widget(RuntimeEngine):
         self.render_scale = self.canvas.ui_scale = strip.scale
         self._place_composer((strip.x, strip.y), *strip.size)
         speed = snap['turn']['speed_value'] + ' tok/s'
-        total = '累计 ' + snap['session']['total_text']
-        ink = self.themes['header']
-        paint = ('composer', speed, total, strip.logical_width, strip.scale, tuple(ink.items()))
+        total = '累计 ' + snap['session']['total_text'] if strip.logical_width == strip.wide else ''
+        angle = 90 - int(time.monotonic()*4) % 16 * 22.5 if snap['header']['pulse'] else 90
+        bg = self.composer_background
+        paint = ('composer', speed, total, strip.logical_width, strip.scale, bg, angle)
         if paint == getattr(self, 'last_paint', None):
             return
         self.canvas.delete('all')
         self.motion_items = []
         self.update_motion()
         w, h = strip.logical_width, strip.height
-        self.canvas.create_line(h/2, h/2, w-h/2, h/2, width=h-1, capstyle='round', fill=ink['bg'])
-        if w == strip.wide:
-            self.text(w/4, h/2, speed, 12, ink['fg'], mono=True, bold=True, anchor='center')
-            self.canvas.create_line(w/2, 6, w/2, h-6, fill=ink['dim'])
-            self.text(3*w/4, h/2, total, 12, ink['muted'], anchor='center')
-        else:
-            self.text(w/2, h/2, speed, 12, ink['fg'], mono=True, bold=True, anchor='center')
+        font = ('Segoe UI', -13)
+        physical_font = (font[0], -round(13*strip.scale))
+        speed_width = self.root.tk.call('font', 'measure', physical_font, speed) / strip.scale
+        total_width = self.root.tk.call('font', 'measure', physical_font, total) / strip.scale
+        ring_x, speed_x, total_x = strip.text_positions(speed_width, total_width)
+        primary, secondary, track, stroke = composer_inks(bg)
+        self.canvas.create_rectangle(0, 0, w, h, fill=bg, outline='')
+        ring = (ring_x+1, h/2-5, ring_x+11, h/2+5)
+        self.canvas.create_oval(*ring, outline=track, width=2)
+        self.canvas.create_arc(*ring, start=angle, extent=-260, style='arc', outline=stroke, width=2)
+        self.canvas.create_text(speed_x, h/2, text=speed, font=font, fill=primary, anchor='w')
+        if total:
+            self.canvas.create_text(total_x, h/2, text=total, font=font, fill=secondary, anchor='w')
         self.last_paint = paint
 
     def draw(self):

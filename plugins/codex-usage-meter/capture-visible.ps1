@@ -42,7 +42,7 @@ $permissionCondition = [System.Windows.Automation.AndCondition]::new(
     [System.Windows.Automation.PropertyCondition]::new($typeProperty, [System.Windows.Automation.ControlType]::Button),
     [System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]$permissionConditions)
 )
-$rowTypes = 'Button','ComboBox','CheckBox','Hyperlink','Edit','RadioButton','Text','SplitButton','MenuItem'
+$rowTypes = 'Button','ComboBox','CheckBox','Hyperlink','Edit','RadioButton','Text','SplitButton','MenuItem','Image','ProgressBar','Slider'
 $rowConditions = foreach ($type in $rowTypes) {
     [System.Windows.Automation.PropertyCondition]::new($typeProperty, [System.Windows.Automation.ControlType]::$type)
 }

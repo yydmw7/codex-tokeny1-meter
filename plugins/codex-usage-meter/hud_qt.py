@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from composer import composer_inks
 from hud_model import VIEW_MODES, cycle_view_mode, hud_dimensions
 from native_window import apply_acrylic, configure_hwnd, show_hwnd_noactivate
 from pixel import GLYPHS, digit_cells
@@ -772,7 +773,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             inside = self._pointer_inside()
             fg_ok = self._demo_mode or (not self.host) or (self.desktop_colors.foreground() in allowed)
             self._set_hover(inside and fg_ok)
-            if self.skin == 'transparent' and time.monotonic() - self.color_sample_at >= 1.0:
+            if self.skin == 'transparent' and (not self.composer_strip or self._hover_expanded) and time.monotonic() - self.color_sample_at >= 1.0:
                 self.color_sample_at = time.monotonic()
                 origin = self.screen().geometry().topLeft()
                 ratio = self.devicePixelRatioF()
@@ -1460,31 +1461,31 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         elided = QFontMetricsF(p.font()).elidedText(fb['message'], Qt.ElideRight, msg_rect.width())
         p.drawText(msg_rect, Qt.AlignVCenter | Qt.AlignLeft, elided)
 
-    def _paint_composer_strip(self, p, w, h, snap, theme):
+    def _paint_composer_strip(self, p, w, h, snap):
         strip = self.composer_strip
         speed = f"{snap['turn']['speed_value']} tok/s"
-        total = f"累计 {snap['session']['total_text']}"
-        speed_font = self._font(12, mono=True, bold=True)
-        total_font = self._font(12)
-        speed_width = QFontMetricsF(speed_font).horizontalAdvance(speed) + 1
-        wide = strip.logical_width == strip.wide
-        total_width = QFontMetricsF(total_font).horizontalAdvance(total) + 1 if wide else 0
-        text_width = 13 + speed_width + (20 + total_width if wide else 0)
-        start = max(5.0, (w - text_width) / 2)
-        self._draw_rounded_box(p, QRectF(0.5, 0.5, w-1, h-1), h/2,
-                               _qcolor(theme['surface'], 166), _qcolor(theme['border'], 36))
-        self._draw_status_dot(p, start+3, h/2, self._tone_color(theme, snap['header']['status_tone']),
-                              snap['header']['pulse'])
-        p.setFont(speed_font)
-        p.setPen(QColor(theme['fg']))
-        p.drawText(QRectF(start+13, 0, speed_width, h), Qt.AlignVCenter | Qt.AlignLeft, speed)
-        if wide:
-            sep = start + 13 + speed_width + 9
-            p.setPen(QPen(_qcolor(theme['muted'], 100), 1))
-            p.drawLine(QPointF(sep, h/2-5), QPointF(sep, h/2+5))
-            p.setFont(total_font)
-            p.setPen(QColor(theme['muted']))
-            p.drawText(QRectF(sep+11, 0, total_width, h), Qt.AlignVCenter | Qt.AlignLeft, total)
+        total = f"累计 {snap['session']['total_text']}" if strip.logical_width == strip.wide else ''
+        font = QFont('Segoe UI')
+        font.setPixelSize(13)
+        p.setFont(font)
+        metrics = QFontMetricsF(font)
+        ring_x, speed_x, total_x = strip.text_positions(metrics.horizontalAdvance(speed), metrics.horizontalAdvance(total))
+        primary, secondary, track, stroke = composer_inks(self.composer_background)
+        # One alpha level keeps the empty part of the layered HWND hoverable.
+        p.fillRect(QRectF(0, 0, w, h), _qcolor(self.composer_background, 1))
+        ring = QRectF(ring_x+1, h/2-5, 10, 10)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(track), 2))
+        p.drawEllipse(ring)
+        p.setPen(QPen(QColor(stroke), 2, Qt.SolidLine, Qt.FlatCap))
+        angle = 90 - math.degrees(self._pulse_phase) if snap['header']['pulse'] else 90
+        p.drawArc(ring, round(angle*16), -260*16)
+        baseline = h/2 + metrics.capHeight()/2
+        p.setPen(QColor(primary))
+        p.drawText(QPointF(speed_x, baseline), speed)
+        if total:
+            p.setPen(QColor(secondary))
+            p.drawText(QPointF(total_x, baseline), total)
 
     # --- State 1: Pill HUD ---
     def _paint_pill(self, p: QPainter, w: float, h: float, snap: dict, theme: dict):
@@ -1913,7 +1914,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
         # During morph animation, smoothly cross-clip/paint the target or pill cleanly
         if self.composer_strip and self._display_state == 'pill':
-            self._paint_composer_strip(p, w, h, snap, theme)
+            self._paint_composer_strip(p, w, h, snap)
         elif self._display_state == 'pill' or h < 72.0:
             self._paint_pill(p, w, h, snap, theme)
         elif self._display_state == 'compact':
