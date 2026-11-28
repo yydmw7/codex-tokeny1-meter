@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
-VERSION = "0.17.4"
+VERSION = "0.17.5"
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 UTC = timezone.utc

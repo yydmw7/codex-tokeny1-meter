@@ -176,6 +176,72 @@ class WidgetStateTests(unittest.TestCase):
         frame=dict(is_codex=True,pid=123,hwnd=99)
         w.accept_frames(dict(frames=[frame],foreground_pid=os.getpid(),foreground_hwnd=100))
         self.assertEqual(w.host['hwnd'],99);self.assertTrue(w.visible)
+
+    def background_read(self):
+        w = self.widget()
+        w.thread = w.load_target = A
+        w.confirmed_thread = None
+        w.host, w.visible, w.tail = None, False, None
+        w.route_source, w.route_status = '等待窗口', '正在识别当前对话'
+        w.sessions = [dict(id=A, name='甲'), dict(id=B, name='乙', aliases=['甲'])]
+        w.bind = Mock()
+        w._ui_show = Mock()
+        frame = dict(is_codex=True, pid=123, hwnd=99, document_title='甲')
+        packet = dict(frames=[frame], targets=1, foreground_pid=4321, foreground_hwnd=77)
+        return w, packet
+
+    def test_background_document_can_confirm_before_or_after_the_requested_log_loads(self):
+        for log_first in (True, False):
+            with self.subTest(log_first=log_first):
+                w, packet = self.background_read()
+                if log_first:
+                    w.q.put(('loaded', (w.epoch, A, 'log A')))
+                    w.pump_queue()
+                    self.assertTrue(w.loading)
+                w.accept_frames(packet)
+                if not log_first:
+                    self.assertTrue(w.loading)
+                    w.q.put(('loaded', (w.epoch, A, 'log A')))
+                    w.pump_queue()
+                self.assertEqual((w.thread, w.confirmed_thread, w.tail), (A, A, 'log A'))
+                self.assertFalse(w.loading)
+                self.assertFalse(w.app_active)
+                self.assertFalse(w.visible)
+                self.assertIsNone(w.host)
+                w._ui_show.assert_not_called()
+                w.bind.assert_not_called()
+
+    def test_background_confirmation_expires_without_one_unique_current_document(self):
+        w, packet = self.background_read()
+        w.tail = 'log A'
+        frame = packet['frames'][0]
+        for change in (dict(frames=[dict(frame, document_title='乙')]),
+                       dict(frames=[dict(frame, document_title='Codex', headers=['甲'])]),
+                       dict(targets=2), dict(failures=['other window']), dict(minimized=1)):
+            with self.subTest(change=change):
+                w.accept_frames(packet)
+                self.assertEqual(w.confirmed_thread, A)
+                w.accept_frames(dict(packet, **change))
+                self.assertIsNone(w.confirmed_thread)
+                self.assertTrue(w.loading)
+        w.sessions[0].update(name='新标题', aliases=['甲'])
+        w.accept_frames(packet)
+        self.assertIsNone(w.confirmed_thread)
+        w.sessions[0]['name'] = w.sessions[1]['name'] = '甲'
+        w.accept_frames(packet)
+        self.assertIsNone(w.confirmed_thread)
+        self.assertIn('同名对话', w.read_message())
+        self.assertEqual(w.thread, A)
+        w.bind.assert_not_called()
+
+    def test_background_confirmation_keeps_a_real_log_error(self):
+        w, packet = self.background_read()
+        w.error, w.tail = '日志读取失败 · PermissionError', 'older data'
+        w.accept_frames(packet)
+        self.assertEqual(w.confirmed_thread, A)
+        self.assertTrue(w.loading)
+        self.assertIn('暂时无法打开日志', w.read_message())
+
     def test_account_reset_discards_prior_routing_counts_and_quotas(self):
         w=self.widget();w.views={('old',):A};w.tails={A:'old'};w.sessions=[dict(id=A)]
         w.follow=False;panel=Mock();w.selector=panel

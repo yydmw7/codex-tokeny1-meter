@@ -34,7 +34,7 @@ from pixel import CARD, FG, LINE, digit_cells, digits
 from placement import OverlayPlacement
 from pricing import PriceCatalog
 from rate_filter import StableRate
-from routing import IPCMonitor, chat_document_title, needs_chat_selection, resolve_thread
+from routing import IPCMonitor, chat_document_title, current_title_matches, needs_chat_selection, resolve_thread
 from sizing import ScaledCanvas, effective_scale, normalize_scale
 from skins import (
     SKINS,
@@ -504,6 +504,7 @@ class RuntimeEngine:
         if len(active) != 1:
             self.drag_end()
             self.app_active = False
+            self._confirm_background_target(frames, data)
             # Routing/loading within Codex never hides the overlay. Only leaving the app does.
             if not data.get('failures') and not data.get('error'):
                 self._ui_hide()
@@ -543,6 +544,35 @@ class RuntimeEngine:
             self.position(frame)
             if not self.visible:
                 self._ui_show()
+
+    def _confirm_background_target(self, frames, data):
+        # A background window may corroborate an existing read, never select another chat.
+        if not self.follow or not self.load_target or self.load_target != self.thread:
+            return
+        from_background = self.route_source == 'background-document'
+        if self.confirmed_thread and not from_background:
+            return
+        title = ''
+        if (len(frames) == 1 and data.get('targets') == 1 and not data.get('minimized')
+                and not data.get('error') and not data.get('failures')):
+            title = chat_document_title(frames[0])
+        matches = {s['id'] for s in current_title_matches(self.sessions, {title})} if title else set()
+        if matches == {self.load_target}:
+            self.confirmed_thread = self.load_target
+            self.route_source = 'background-document'
+            self.route_status = '后台窗口标题已校验'
+            if self.tail and not self.error:
+                self.loading = False
+        elif self.load_target in matches:
+            self.confirmed_thread = None
+            self.loading = True
+            self.route_source = 'background-document'
+            self.route_status = '同名对话待识别 · 右键可手动固定'
+        elif from_background:
+            self.confirmed_thread = None
+            self.loading = True
+            self.route_source = '等待窗口'
+            self.route_status = '正在识别当前对话'
 
     def _route_frame(self, frame):
         if not self.follow:

@@ -16,6 +16,10 @@ def chat_document_title(frame):
     return '' if title in ('codex', 'chatgpt') else title
 
 
+def current_title_matches(sessions, titles):
+    return [s for s in sessions if normalized(s.get('name')) in titles]
+
+
 def needs_chat_selection(status):
     return (status or '').startswith(('同名对话待识别', '同名标识冲突'))
 
@@ -52,7 +56,7 @@ def resolve_thread(frame,sessions,ipc):
     window_title = normalized(frame.get('title'))
     if not document and window_title not in ('', 'codex', 'chatgpt'):
         titles.add(window_title)
-    candidates = [s for s in sessions if normalized(s.get('name')) in titles]
+    candidates = current_title_matches(sessions, titles)
     if not candidates:
         candidates = [s for s in sessions if any(normalized(alias) in titles for alias in s.get('aliases', []))]
     matches={s['id'] for s in candidates}
