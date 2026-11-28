@@ -50,12 +50,73 @@ class WidgetStateTests(unittest.TestCase):
 
     def widget(self):
         w=Widget.__new__(Widget);w.root=Root();w.q=queue.Queue();w.epoch=2;w.tails={};w.tail=None
+        w.current_view=None;w.last_composer_reading=None;w.reconnecting_thread=None
         w.follow=True;w.confirmed_thread=B;w.loading=True;w.error=None
         w.selector=None;w.app_active=True
         w.drag_end=Mock()
         w.show_overlay=lambda:setattr(w,'visible',True)
         w.draw=lambda:None;w.accept_tail=lambda tail:setattr(w,'tail',tail)
         return w
+
+    def test_inline_values_belong_to_the_chat_that_is_reconnecting(self):
+        w = self.widget()
+        w.thread = w.confirmed_thread = w.load_target = A
+        w.loading = False
+        w.host = dict(hwnd=1, headers=[])
+        w.ipc = dict(connected=True, ids=[A])
+        w.sessions = [dict(id=A, name='甲'), dict(id=B, name='乙')]
+        snap = dict(turn={'speed_value':'41.2'}, session={'total_text':'1.24M'})
+        self.assertEqual(w.composer_readout(snap), ('41.2 tok/s', '累计 1.24M', False))
+        w.accept_ipc(dict(connected=False, ids=[]))
+        self.assertTrue(w.loading)  # Details still require a confirmed route.
+        snap['turn']['speed_value'] = '--'
+        snap['session']['total_text'] = '—'
+        self.assertEqual(w.composer_readout(snap), ('41.2 tok/s', '累计 1.24M', True))
+        w.accept_ipc(dict(connected=True, ids=[A]))
+        self.assertEqual(w.composer_readout(snap), ('41.2 tok/s', '累计 1.24M', True))
+        w.tail = SimpleNamespace(prompt='')
+        w._route_frame(w.host)
+        snap['turn']['speed_value'] = '45.0'
+        snap['session']['total_text'] = '1.25M'
+        self.assertEqual(w.composer_readout(snap), ('45.0 tok/s', '累计 1.25M', False))
+        w.accept_ipc(dict(connected=False, ids=[]))
+        w.accept_ipc(dict(connected=True, ids=[B]))
+        self.assertEqual(w.composer_readout(snap), ('读取中', '', True))
+
+    def test_inline_drops_cached_values_on_a_different_header_during_reconnect(self):
+        w = self.widget()
+        w.thread = w.confirmed_thread = w.load_target = A
+        w.loading, w.proposed = False, None
+        w.host = dict(hwnd=1, headers=['甲'])
+        w.sessions = [dict(id=A, name='甲'), dict(id=B, name='乙')]
+        w.ipc = dict(connected=True, ids=[A])
+        snap = dict(turn={'speed_value':'37.0'}, session={'total_text':'6.01M'})
+        w.composer_readout(snap)
+        w.accept_ipc(dict(connected=False, ids=[]))
+        w._route_frame(dict(hwnd=1, headers=['乙']))
+        self.assertEqual(w.composer_readout(snap), ('读取中', '', True))
+        w.q.put(('polled', (w.epoch, 'late old data')))
+        w.pump_queue()
+        self.assertEqual(w.composer_readout(snap), ('读取中', '', True))
+
+    def test_new_local_usage_restores_a_verified_chat_even_if_ipc_stays_offline(self):
+        w = self.widget()
+        w.thread = w.confirmed_thread = w.load_target = A
+        w.loading, w.total = False, 100
+        w.host = dict(hwnd=1, headers=['甲'])
+        w.sessions = [dict(id=A,name='甲')]
+        w.ipc = dict(connected=True, ids=[A])
+        snap = dict(turn={'speed_value':'25.0'}, session={'total_text':'100'})
+        w.composer_readout(snap)
+        w.accept_ipc(dict(connected=False, ids=[]))
+        w.sync_performance = Mock()
+        tail = SimpleNamespace(session=A, turn='t1', last_exact=None, totals={'total_tokens':100})
+        Widget.accept_tail(w, tail)
+        self.assertEqual(w.composer_readout(snap), ('25.0 tok/s', '累计 100', True))
+        tail.totals['total_tokens'] = 160
+        Widget.accept_tail(w, tail)
+        snap['session']['total_text'] = '160'
+        self.assertEqual(w.composer_readout(snap), ('25.0 tok/s', '累计 160', False))
     def test_mcp_reuses_widget_across_data_directories_and_receives_its_pid(self):
         with tempfile.TemporaryDirectory() as tmp, patch('widget_control.runtime_dir',return_value=Path(tmp)):
             home = Path(tmp) / 'home'

@@ -551,6 +551,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.hide()
         self.visible = False
         self._strip_paint_key = None
+        self.update_composer_dots(False)
         self._sync_pulse_timer(False)
 
     def _ui_pos(self):
@@ -790,6 +791,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         if self.closed:
             return
         if self.visible and self.app_active:
+            if self.composer_strip and self._display_state == 'pill':
+                self.update_composer_dots(self._paint_snapshot['composer'][2])
             g = self.geometry()
             allowed = {int(self.host['hwnd'])} if self.host else set()
             if self.native_handle:
@@ -929,6 +932,13 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.update(QRectF(8*self.render_scale, 10*self.render_scale,
                                24*self.render_scale, 25*self.render_scale).toAlignedRect())
 
+    def _ui_composer_dots(self):
+        strip = self.composer_strip
+        if self.visible and strip and self._display_state == 'pill':
+            scale = self.render_scale
+            self.update(QRectF((strip.dots_x-1)*scale, 0, (strip.dots_width+2)*scale,
+                               strip.height*scale).toAlignedRect())
+
     def draw(self):
         snap = self.hud_snapshot()
         self._paint_snapshot = snap
@@ -946,14 +956,17 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         inline = self.composer_strip and self._display_state == 'pill'
         if inline:
             self._sync_pulse_timer(False)
+            speed, total, waiting = snap['composer']
+            self.update_composer_dots(waiting)
             key = (self.composer_strip.logical_width, self.render_scale, self.composer_background,
-                   snap['turn']['speed_value'], snap['session']['total_text'] if self.composer_strip.logical_width == self.composer_strip.wide else None)
+                   speed, total if self.composer_strip.logical_width == self.composer_strip.wide else '')
             if key == self._strip_paint_key:
                 return
             self._strip_paint_key = key
             self.update()
             return
         self._strip_paint_key = None
+        self.update_composer_dots(False)
         toast_alive = bool(self._toast_text and time.monotonic() < self._toast_until)
         self._sync_pulse_timer(bool(self.visible and self.app_active and (snap['header']['pulse'] or toast_alive)))
         self.update()
@@ -1519,8 +1532,9 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def _paint_composer_strip(self, p, w, h, snap):
         strip = self.composer_strip
-        speed = f"{snap['turn']['speed_value']} tok/s"
-        total = f"累计 {snap['session']['total_text']}" if strip.logical_width == strip.wide else ''
+        speed, total, waiting = snap['composer']
+        if strip.logical_width != strip.wide:
+            total = ''
         font = QFont('Segoe UI')
         font.setPixelSize(13)
         p.setFont(font)
@@ -1535,6 +1549,9 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         if total:
             p.setPen(QColor(secondary))
             p.drawText(QPointF(total_x, baseline), total)
+        if waiting:
+            p.setPen(QColor(secondary))
+            p.drawText(QPointF(strip.dots_x, baseline), self.composer_dots)
 
     # --- State 1: Pill HUD ---
     def _paint_pill(self, p: QPainter, w: float, h: float, snap: dict, theme: dict):

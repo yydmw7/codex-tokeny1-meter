@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "codex-usage-meter",
-  "version": "0.17.1",
+  "version": "0.17.2",
   "description": "在 Codex 输入栏显示本轮速度与累计 token，单击展开对话统计、额度和人民币费用估算。",
   "license": "MIT",
   "extensions": {

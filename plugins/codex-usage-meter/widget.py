@@ -152,6 +152,10 @@ class RuntimeEngine:
         self.host = None
         self.composer_strip = None
         self.composer_background = '#2e2e2e'
+        self.last_composer_reading = None
+        self.reconnecting_thread = None
+        self.composer_dots_started = None
+        self.composer_dots = ''
         self.app_active = False
         self.route_source = '等待窗口'
         self.error = None
@@ -297,6 +301,7 @@ class RuntimeEngine:
     def bind(self, ident, manual=False):
         if manual:
             self.follow = False
+            self.reconnecting_thread = None
         # A manual choice must dismiss the selector even if this thread is already loaded.
         self._ui_close_selector()
         if ident == self.load_target and (self.loading or self.tail) and not self.error:
@@ -305,6 +310,10 @@ class RuntimeEngine:
             self.draw()
             return
         candidate = next((s for s in self.sessions if s['id'] == ident), None)
+        if ident != self.thread:
+            self.last_composer_reading = None
+            self.reconnecting_thread = None
+            self.composer_dots_started = None
         self.epoch += 1
         generation = self.epoch
         self.load_target = ident
@@ -349,6 +358,7 @@ class RuntimeEngine:
 
     def enable_follow(self):
         self.follow = True
+        self.reconnecting_thread = None
         self.route_status = '正在识别当前对话'
         self.loading = True
         self.load_target = None
@@ -446,6 +456,7 @@ class RuntimeEngine:
         self.drag_end()
         self.loading = True
         self.confirmed_thread = None
+        self.reconnecting_thread = None
         self.proposed = None
         self.app_active = False
         self.hover = False
@@ -514,6 +525,7 @@ class RuntimeEngine:
                 self.confirmed_thread = None
                 self.proposed = None
                 self.loading = True
+                self.reconnecting_thread = None
         self.host = frame
         self.app_active = True
         self.attached = True
@@ -543,6 +555,7 @@ class RuntimeEngine:
                 self.loading = False
             return
         view = (frame.get('hwnd'), tuple(frame.get('header_keys', []))) if frame.get('header_keys') else None
+        previous_view = self.current_view
         self.current_view = view
         if not hasattr(self, 'views'):
             self.views = {}
@@ -563,6 +576,12 @@ class RuntimeEngine:
         ):
             ident = self.thread
             self.route_source = 'explicit-prompt'
+        if self.reconnecting_thread:
+            if ident == self.reconnecting_thread:
+                if self.ipc['connected'] and ident in self.ipc['ids']:
+                    self.reconnecting_thread = None
+            elif ident or frame.get('headers') or view != previous_view:
+                self.reconnecting_thread = None
         if ident:
             if view:
                 self.views[view] = ident
@@ -616,7 +635,11 @@ class RuntimeEngine:
         self.tail = tail
         self.current_turn = tail.turn
         self.exact = tail.last_exact
-        self.total = tail.totals['total_tokens'] if tail.totals else None
+        total = tail.totals['total_tokens'] if tail.totals else None
+        # A new local usage record for the independently confirmed chat also restores live readings.
+        if self.reconnecting_thread == self.confirmed_thread == tail.session and total is not None and total != self.total:
+            self.reconnecting_thread = None
+        self.total = total
         self.sync_performance()
 
     def sync_performance(self):
@@ -691,6 +714,8 @@ class RuntimeEngine:
         self.quota_caption = '本地快照'
         self.error = None
         self.loading = True
+        self.last_composer_reading = None
+        self.reconnecting_thread = None
         self.route_status = '登录状态变化 · 正在重新识别'
         self.cost_key = self.cost = None
         self.ipc = {'connected': False, 'ids': []}
@@ -702,10 +727,20 @@ class RuntimeEngine:
     def accept_ipc(self, value):
         previous = self.ipc
         self.ipc = value
-        if not self.follow or not self.confirmed_thread:
-            return
         old_ids = set(previous['ids']) if previous['connected'] else set()
         ids = set(value['ids']) if value['connected'] else set()
+        if self.reconnecting_thread and ids and self.reconnecting_thread not in ids:
+            self.reconnecting_thread = None
+        if not self.follow or not self.confirmed_thread:
+            return
+        lost_connection = previous['connected'] and not value['connected']
+        if lost_connection or (self.confirmed_thread in old_ids and not ids):
+            self.reconnecting_thread = self.confirmed_thread
+        elif self.reconnecting_thread and value['connected']:
+            same_header = (not previous['connected'] and not ids and self.host
+                           and resolve_thread(self.host, self.sessions, {})[0] == self.confirmed_thread)
+            if ids == {self.confirmed_thread} or same_header:
+                self.reconnecting_thread = None
         if old_ids == ids or ids == {self.confirmed_thread}:
             return
         # A verified window title still identifies this chat across an IPC reconnect.
@@ -810,8 +845,41 @@ class RuntimeEngine:
         if changed:
             self.draw()
 
+    def composer_readout(self, snap):
+        verified = self.thread is not None and self.thread == self.load_target and (
+            not self.follow or self.confirmed_thread == self.thread)
+        reconnecting = self.thread is not None and self.thread == self.reconnecting_thread
+        if self.loading or reconnecting:
+            last = self.last_composer_reading
+            if last and last[0] == self.thread and (verified or reconnecting):
+                return (*last[1], True)
+            if last:
+                self.last_composer_reading = None
+                self.composer_dots_started = None
+            return '读取中', '', True
+
+        speed, total = snap['turn']['speed_value'], snap['session']['total_text']
+        labels = (speed + ' tok/s', '累计 ' + total)
+        if verified and (speed != '--' or total != '—'):
+            self.last_composer_reading = (self.thread, labels)
+        return (*labels, False)
+
+    def update_composer_dots(self, waiting):
+        dots = ''
+        if waiting:
+            now = time.monotonic()
+            if self.composer_dots_started is None:
+                self.composer_dots_started = now
+            step = int((now - self.composer_dots_started) / 0.32)
+            dots = ('...', '.', '..')[step % 3]
+        else:
+            self.composer_dots_started = None
+        if dots != self.composer_dots:
+            self.composer_dots = dots
+            self._ui_composer_dots()
+
     def hud_snapshot(self):
-        return build_hud_snapshot(
+        snap = build_hud_snapshot(
             thread=self.thread,
             sessions=self.sessions,
             follow=self.follow,
@@ -829,6 +897,8 @@ class RuntimeEngine:
             quota_caption=self.quota_caption,
             cost=self.cost if self.tail else None,
         )
+        snap['composer'] = self.composer_readout(snap)
+        return snap
 
     def build_status_payload(self, geometry_str=''):
         return {
@@ -1226,6 +1296,8 @@ class Widget(RuntimeEngine):
             return
         changed = False
         if self.visible and self.app_active:
+            if self.composer_strip and not self.panel_open and self.composer_dots_started is not None:
+                self.update_composer_dots(True)
             point = self.desktop_colors.cursor()
             x, y = self.root.winfo_x(), self.root.winfo_y()
             allowed = {int(self.host['hwnd'])} if self.host else set()
@@ -1328,12 +1400,17 @@ class Widget(RuntimeEngine):
             self.root.geometry(f'{width}x{height}+{x}+{y}')
         self.width, self.height = width, height
 
+    def _ui_composer_dots(self):
+        self.canvas.itemconfigure('composer-dots', text=self.composer_dots)
+
     def _draw_composer_strip(self, strip, snap):
         self.logical_width, self.logical_height = strip.logical_width, strip.height
         self.render_scale = self.canvas.ui_scale = strip.scale
         self._place_composer((strip.x, strip.y), *strip.size)
-        speed = snap['turn']['speed_value'] + ' tok/s'
-        total = '累计 ' + snap['session']['total_text'] if strip.logical_width == strip.wide else ''
+        speed, total, waiting = snap['composer']
+        if strip.logical_width != strip.wide:
+            total = ''
+        self.update_composer_dots(waiting)
         bg = self.composer_background
         paint = ('composer', strip.logical_width, strip.scale, bg, speed, total)
         previous = getattr(self, 'last_paint', None)
@@ -1347,9 +1424,8 @@ class Widget(RuntimeEngine):
         speed_x, total_x = strip.text_positions(speed_width, total_width)
         if previous and previous[:4] == paint[:4]:
             for tag, label, pos in (('composer-speed', speed, speed_x), ('composer-total', total, total_x)):
-                if label:
-                    self.canvas.itemconfigure(tag, text=label)
-                    self.canvas.coords(tag, round(pos*strip.scale), round(h/2*strip.scale))
+                self.canvas.itemconfigure(tag, text=label)
+                self.canvas.coords(tag, round(pos*strip.scale), round(h/2*strip.scale))
             self.last_paint = paint
             return
         self.canvas.delete('all')
@@ -1359,8 +1435,10 @@ class Widget(RuntimeEngine):
         hit = ('button-expand',)
         self.canvas.create_rectangle(0, 0, w, h, fill=bg, outline='', tags=hit)
         self.canvas.create_text(speed_x, h/2, text=speed, font=font, fill=primary, anchor='w', tags=hit+('composer-speed',))
-        if total:
+        if strip.logical_width == strip.wide:
             self.canvas.create_text(total_x, h/2, text=total, font=font, fill=secondary, anchor='w', tags=hit+('composer-total',))
+        self.canvas.create_text(strip.dots_x, h/2, text=self.composer_dots, font=font, fill=secondary, anchor='w',
+                                tags=hit+('composer-dots',))
         self.last_paint = paint
 
     def _text_height(self, value, size, width, bold=False):
@@ -1380,6 +1458,7 @@ class Widget(RuntimeEngine):
         if strip and not self.panel_open:
             self._draw_composer_strip(strip, snap)
             return
+        self.update_composer_dots(False)
         minimal = self.minimal and not strip and not self.panel_open
         compact_view = self.compact and not strip
         full = not minimal and not compact_view

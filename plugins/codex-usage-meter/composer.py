@@ -67,6 +67,7 @@ class ComposerStrip:
     height = 24
     wide = 212
     narrow = 106
+    dots_width = 14
 
     @classmethod
     def fit(cls, frame):
@@ -98,8 +99,13 @@ class ComposerStrip:
     def text_positions(self, speed_width, total_width):
         label_gap = 5 if total_width else 0
         text_width = speed_width + label_gap + total_width
-        speed_x = max(1, self.logical_width - 3 - text_width)
+        speed_x = max(1, self.dots_x - text_width)
         return speed_x, speed_x + speed_width + label_gap
+
+    @property
+    def dots_x(self):
+        # Reserve the same trailing space even when the ellipsis is hidden.
+        return self.logical_width - 3 - self.dots_width
 
     def panel_scale(self, preferred, width, height):
         left, top, right, bottom = self.bounds

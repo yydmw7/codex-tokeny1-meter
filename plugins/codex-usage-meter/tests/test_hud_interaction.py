@@ -26,7 +26,7 @@ class HUDInteractionTests(unittest.TestCase):
         root = Path(self.folder.name)
         self.w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
         self.addCleanup(self.w.meter.db.close)
-        self.addCleanup(self.w.close)
+        self.addCleanup(self.dispose_window)
         w = self.w
         w.host = dict(hwnd=101, x=-4000, y=0, width=2048, height=1104,
                       work=[-4000, 0, -1952, 1104], device_pixel_ratio=1.25)
@@ -40,6 +40,11 @@ class HUDInteractionTests(unittest.TestCase):
         cursor.start().pos.side_effect = lambda: self.pointer
         self.addCleanup(cursor.stop)
         self.app.processEvents()
+
+    def dispose_window(self):
+        self.w.close()
+        self.w.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def finish_animation(self):
         anim = self.w._morph_anim

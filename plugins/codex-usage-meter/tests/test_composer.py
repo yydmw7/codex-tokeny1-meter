@@ -63,6 +63,14 @@ class ComposerLayoutTests(unittest.TestCase):
 
 
 class ComposerWindowTests(unittest.TestCase):
+    def close_qt_window(self, app, window):
+        from PySide6.QtCore import QEvent
+        # These fixtures share QApplication with the later native menu tests.
+        window.close()
+        window.meter.db.close()
+        window.deleteLater()
+        app.sendPostedEvents(window, QEvent.DeferredDelete)
+
     @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
     def test_inline_updates_paint_only_when_visible_text_changes_and_do_not_pulse(self):
         from PySide6.QtWidgets import QApplication
@@ -73,6 +81,7 @@ class ComposerWindowTests(unittest.TestCase):
             w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
             try:
                 w.follow = False
+                w.loading = False
                 w.accept_frames(self.frame(440))
                 app.processEvents()
                 snap = w.hud_snapshot()
@@ -84,12 +93,11 @@ class ComposerWindowTests(unittest.TestCase):
                         w.draw()
                     repaint.assert_not_called()
                     self.assertFalse(w._pulse_timer.isActive())
-                    snap['turn']['speed_value'] = '37.9'
+                    snap['composer'] = ('37.9 tok/s', '累计 —', False)
                     w.draw()
                     repaint.assert_called_once()
             finally:
-                w.close()
-                w.meter.db.close()
+                self.close_qt_window(app, w)
 
     def frame(self, gap):
         frame = dict(hwnd=77, pid=22, is_codex=True, x=-4400, y=0, width=1100, height=800,
@@ -104,7 +112,7 @@ class ComposerWindowTests(unittest.TestCase):
         from hud_qt import QtHUDWindow
         app = QApplication.instance() or QApplication([])
         strip = ComposerStrip.fit(dict(x=0, y=0, width=500, height=100, composer_slot=(20,60,460,88)))
-        snap = dict(turn={'speed_value':'38.6'}, session={'total_text':'1.24M'}, header={'pulse':False})
+        snap = dict(composer=('38.6 tok/s', '累计 1.24M', False))
         for bg in ('#2e2e2e', '#fafafa'):
             sample = QImage(*strip.size, QImage.Format_RGB32)
             sample.fill(QColor(bg))
@@ -122,6 +130,71 @@ class ComposerWindowTests(unittest.TestCase):
                                 for x in range(55) for y in range(sample.height())))
             self.assertTrue(all(sample.pixelColor(x,0).name() == bg for x in range(sample.width())))
             self.assertTrue(all(sample.pixelColor(0,y).name() == bg for y in range(sample.height())))
+
+    @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
+    def test_switch_and_reconnect_animate_only_the_fixed_ellipsis_pixels(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QApplication
+        from hud_qt import QtHUDWindow
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            w = QtHUDWindow(home=Path(folder)/'home', data=Path(folder)/'data', start_services=False)
+            # Render in memory without opening another native tool window.
+            w.visible = True
+            def pixels():
+                img = QImage(w.width, w.height, QImage.Format_ARGB32_Premultiplied)
+                img.fill(Qt.transparent)
+                w.render(img)
+                return img
+            try:
+                for gap in (440, 155):
+                    w.follow = True
+                    w.thread = w.load_target = w.confirmed_thread = 'a'
+                    w.sessions = [dict(id='a', name='甲'), dict(id='b', name='乙')]
+                    w.loading = False
+                    w.rate, w.total = 38.6, 1_240_000
+                    w.ipc = dict(connected=True, ids=['a'])
+                    frame = self.frame(gap)
+                    frame['frames'][0]['headers'] = ['甲']
+                    w.accept_frames(frame)
+                    app.processEvents()
+                    before = pixels()
+                    box = w.geometry()
+                    strip = w.composer_strip
+                    first_dot = int((strip.dots_x-1)*strip.scale)
+                    def body(img):
+                        return img.copy(0, 0, first_dot, w.height)
+                    with patch('widget.time.monotonic',return_value=100):
+                        w.accept_ipc(dict(connected=False, ids=[]))
+                        with patch.object(w, 'update') as repaint:
+                            w.draw()
+                            repaint.assert_called_once()
+                            self.assertGreaterEqual(repaint.call_args.args[0].left(), first_dot)
+                    self.assertEqual(w._paint_snapshot['composer'], ('38.6 tok/s', '累计 1.24M', True))
+                    full = pixels()
+                    self.assertEqual(body(before), body(full))
+                    self.assertNotEqual(before, full)
+                    images = []
+                    for moment, dots in ((100.34, '.'), (100.68, '..')):
+                        with patch('widget.time.monotonic',return_value=moment), patch.object(w, 'update') as repaint:
+                            w._update_appearance()
+                            repaint.assert_called_once()
+                            self.assertGreaterEqual(repaint.call_args.args[0].left(), first_dot)
+                        self.assertEqual(w.composer_dots, dots)
+                        images.append(pixels())
+                    self.assertNotEqual(images[0], images[1])
+                    self.assertTrue(all(body(img) == body(before) for img in images))
+                    frame['frames'][0]['headers'] = ['乙']
+                    w.accept_frames(frame)
+                    self.assertEqual(w._paint_snapshot['composer'], ('读取中', '', True))
+                    self.assertEqual(w.composer_dots, '...')
+                    self.assertNotEqual(body(pixels()), body(before))
+                    self.assertEqual(w.geometry(), box)
+                    self.assertFalse(w._pulse_timer.isActive())
+                    w.proposed = None
+            finally:
+                self.close_qt_window(app, w)
 
     @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
     def test_screen_mapping_translates_the_row_with_the_host_on_a_scaled_left_monitor(self):
@@ -174,8 +247,7 @@ class ComposerWindowTests(unittest.TestCase):
                 self.assertEqual(w.y(), 45)
                 app.processEvents()
             finally:
-                w.close()
-                w.meter.db.close()
+                self.close_qt_window(app, w)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows Tk window')
     def test_tk_displays_total_only_in_the_wide_strip_and_opens_from_its_click_target(self):
@@ -185,21 +257,34 @@ class ComposerWindowTests(unittest.TestCase):
             w = Widget(home=root/'home', data=root/'data')
             try:
                 w.follow = False
+                w.loading = False
                 def painted():
-                    return [w.canvas.itemcget(item, 'text') for item in w.canvas.find_all() if w.canvas.type(item) == 'text']
+                    return [w.canvas.itemcget(item, 'text') for item in w.canvas.find_all()
+                            if w.canvas.type(item) == 'text' and w.canvas.itemcget(item,'text')]
                 w.accept_frames(self.frame(440))
                 self.assertIn('累计 —', painted())
                 w.accept_frames(self.frame(155))
                 self.assertEqual(painted(), ['-- tok/s'])
                 before = w.canvas.find_all()
                 snap = w.hud_snapshot()
-                snap['turn']['speed_value'] = '41.2'
+                snap['composer'] = ('41.2 tok/s', '累计 —', False)
                 w._draw_composer_strip(w.composer_strip, snap)
                 self.assertEqual(before, w.canvas.find_all())
                 self.assertEqual(painted(), ['41.2 tok/s'])
                 w.hover = True
                 w.draw()
                 self.assertEqual(painted(), ['-- tok/s'])
+                w.loading = True
+                with patch('widget.time.monotonic',return_value=100):
+                    w.draw()
+                self.assertEqual(painted(), ['读取中', '...'])
+                with patch('widget.time.monotonic',return_value=100.35), patch.object(w.canvas,'itemconfigure',wraps=w.canvas.itemconfigure) as repaint:
+                    w.update_composer_dots(True)
+                    repaint.assert_called_once_with('composer-dots', text='.')
+                self.assertEqual(painted(), ['读取中', '.'])
+                self.assertEqual(w.canvas.find_all(), before)
+                w.loading = False
+                w.draw()
                 self.assertTrue(all('button-expand' in w.canvas.gettags(i) for i in w.canvas.find_all()))
                 w.button_actions['expand']()
                 self.assertIn('对话累计', painted())
