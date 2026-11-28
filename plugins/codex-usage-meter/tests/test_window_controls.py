@@ -20,6 +20,7 @@ class WindowControlTests(unittest.TestCase):
         w.root=Mock();w.root.winfo_x.return_value=400;w.root.winfo_y.return_value=200
         w.canvas=Mock();w.canvas.gettags.return_value=();w.button_actions={}
         w.pin=pin;w.pin_var=Mock();w.drag_offset=None;w.manual=False
+        w._press_origin=None;w._pressed_button=None;w._drag_moved=False
         w.resize_state=None;w.scale=1.0;w.render_scale=1.0;w.scale_var=Mock()
         w.logical_width=344;w.logical_height=338;w.width=344;w.height=338;w.placement=OverlayPlacement()
         w.host=dict(hwnd=99,x=100,y=50,width=1000,height=700,work=(0,0,1920,1080))
@@ -63,6 +64,21 @@ class WindowControlTests(unittest.TestCase):
         w.drag_start(event());w.drag(event(600,400))
         self.assertIsNone(w.drag_offset);w.root.geometry.assert_not_called()
         self.assertIsNone(w.resize_state);w.canvas.grab_set.assert_not_called()
+
+    def test_button_click_requires_release_over_the_same_control_without_dragging(self):
+        w=self.widget(); action=Mock(); w.button_actions={'theme':action}
+        w.canvas.gettags.return_value=('button-theme',)
+        w.canvas.find_overlapping.return_value=(11,)
+        w.drag_start(event());action.assert_not_called()
+        w.drag(event(411,220));w.drag_end(event(411,220));action.assert_called_once()
+        w.drag_start(event());w.drag(event(450,220));w.drag_end(event());action.assert_called_once()
+        w.drag_start(event());w.canvas.gettags.return_value=('button-close',)
+        w.drag_end(event());action.assert_called_once()
+        w.save_preferences.assert_not_called()
+
+    def test_release_uses_last_pointer_position_even_if_motion_was_coalesced(self):
+        w=self.widget();w.drag_start(event());w.drag(event(500,300));w.drag_end(event(510,350))
+        self.assertEqual(w.placement.current_offset(w.host),[400,280])
 
     def test_configure_events_never_change_manual_position_state(self):
         for manual in (False,True):

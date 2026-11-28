@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from hud_model import VIEW_MODES, anchored_morph_position, cycle_view_mode, hud_dimensions
+from hud_model import VIEW_MODES, cycle_view_mode, hud_dimensions
 from native_window import apply_acrylic, configure_hwnd, show_hwnd_noactivate
 from pixel import GLYPHS, digit_cells
 from placement import OverlayPlacement
@@ -311,6 +311,11 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
         self._hover_expanded = False
         self._menu_open = False
+        self._press_pos = None
+        self._pressed_action = None
+        self._passed_drag_threshold = False
+        self._hold_pill = False
+        self._last_body_click = False
         self._display_state = self._target_display_state()
         self._hit_regions: list[tuple[QRectF, str, str]] = []
         self._hover_target: str | None = None
@@ -325,6 +330,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._morph_anim = QVariantAnimation(self)
         self._morph_anim.setDuration(175)
         self._morph_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._morph_anim.setStartValue(0.0)
+        self._morph_anim.setEndValue(1.0)
         self._morph_anim.valueChanged.connect(self._on_morph_step)
         self._morph_anim.finished.connect(self._on_morph_finished)
 
@@ -362,10 +369,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
         self._apply_skin_palette()
         self._sync_size_immediate()
-        screen = QApplication.primaryScreen()
-        if screen:
-            ag = screen.availableGeometry()
-            self.move(max(ag.left() + 20, ag.right() - self.width - 36), max(ag.top() + 48, ag.bottom() - self.height - 64))
         self.hide()
 
         if self._demo_mode:
@@ -536,6 +539,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._collapse_timer.stop()
         self._tooltip.hide()
         self._hover_expanded = False
+        self._hold_pill = False
         self.hover = False
         self._morph_anim.stop()
         if self.isVisible():
@@ -551,7 +555,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         return _qt_host_frame(frame, QApplication.screens()) if os.name == 'nt' else frame
 
     def _ui_move(self, x, y):
-        if self._morph_anim.state() == QVariantAnimation.Running:
+        if self._press_pos is not None or self._morph_anim.state() != QVariantAnimation.Stopped or self._menu_open or self.selector:
             return
         self.move(int(x), int(y))
 
@@ -583,7 +587,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             return 'expanded'
         if self.view_mode == 'compact':
             return 'compact'
-        return 'expanded' if (self._hover_expanded or self._menu_open or self.selector is not None) else 'pill'
+        return 'expanded' if self._hover_expanded else 'pill'
 
     def _corner_radius(self):
         if self._display_state == 'pill':
@@ -592,69 +596,57 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             return 14.0
         return 16.0
 
-    def _host_bounds(self):
-        if isinstance(self.host, dict):
-            work = self.host.get('work')
-            if isinstance(work, (list, tuple)) and len(work) == 4:
-                return tuple(work)
-            if all(k in self.host for k in ('x', 'y', 'width', 'height')):
-                return (
-                    self.host['x'],
-                    self.host['y'],
-                    self.host['x'] + self.host['width'],
-                    self.host['y'] + self.host['height'],
-                )
-        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
-        if screen:
-            ag = screen.availableGeometry()
-            return (ag.left(), ag.top(), ag.right() + 1, ag.bottom() + 1)
-        return None
+    def _placement_frame(self):
+        if self.host:
+            return self.host
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        return dict(x=area.x(), y=area.y(), width=area.width(), height=area.height(),
+                    work=[area.left(), area.top(), area.right()+1, area.bottom()+1],
+                    device_pixel_ratio=screen.devicePixelRatio())
+
+    def _position_for_size(self, frame, width, height):
+        if self.view_mode != 'auto' and self.placement.is_manual(frame):
+            fallback = (width, height)  # Old fixed-view settings saved the visible top-left.
+        else:
+            pw, ph = hud_dimensions('pill', 0, False)
+            scale = effective_scale(self.scale, pw, ph, frame)
+            fallback = (round(pw*scale), round(ph*scale))
+        return self.placement.anchored_position(frame, width, height, fallback)
 
     def _compute_logical_size(self, state, snap):
         has_spark = len(snap['turn']['sparkline']) >= 2
         return hud_dimensions(state, len(snap['quotas']), snap['feedback']['visible'], has_sparkline=has_spark)
 
-    def _sync_size_immediate(self, snap=None):
-        snap = snap or self.hud_snapshot()
-        state = self._target_display_state()
+    def _target_geometry(self, state, snap):
         self._display_state = state
         lw, lh = self._compute_logical_size(state, snap)
         self.logical_width, self.logical_height = lw, lh
-        self.render_scale = effective_scale(self.scale, lw, lh, self.host)
-        w, h = round(lw * self.render_scale), round(lh * self.render_scale)
-        old_w, old_h = self.width, self.height
-        self.width, self.height = w, h
-        if (w, h) != (self.QWidget_size()):
-            x, y = anchored_morph_position(self.x(), self.y(), old_w, old_h, w, h, self._host_bounds())
-            self.setGeometry(x, y, w, h)
-            if self.host and not self.manual and state == 'pill':
-                self.position(self.host)
+        frame = self._placement_frame()
+        self.render_scale = effective_scale(self.scale, lw, lh, frame)
+        self.width, self.height = round(lw*self.render_scale), round(lh*self.render_scale)
+        x, y = self._position_for_size(frame, self.width, self.height)
+        return QRect(x, y, self.width, self.height)
 
-    def QWidget_size(self):
-        return (QWidget.width(self), QWidget.height(self))
+    def _sync_size_immediate(self, snap=None):
+        self._morph_anim.stop()
+        target = self._target_geometry(self._target_display_state(), snap or self.hud_snapshot())
+        if target != self.geometry():
+            self.setGeometry(target)
+            self._refresh_acrylic()
 
     def _morph_to_state(self, new_state, snap=None):
-        snap = snap or self.hud_snapshot()
-        lw, lh = self._compute_logical_size(new_state, snap)
-        scale = effective_scale(self.scale, lw, lh, self.host)
-        nw, nh = round(lw * scale), round(lh * scale)
         cur = self.geometry()
-        if new_state == self._display_state and (nw, nh) == (cur.width(), cur.height()):
+        target = self._target_geometry(new_state, snap or self.hud_snapshot())
+        self._morph_anim.stop()
+        if target == cur:
             return
-        nx, ny = anchored_morph_position(cur.x(), cur.y(), cur.width(), cur.height(), nw, nh, self._host_bounds())
-        self._display_state = new_state
-        self.logical_width, self.logical_height = lw, lh
-        self.render_scale = scale
-        self.width, self.height = nw, nh
         if not self.isVisible():
-            self.setGeometry(nx, ny, nw, nh)
+            self.setGeometry(target)
             return
         self._refresh_acrylic(force_disable=True)
-        self._morph_anim.stop()
-        self._morph_start_geom = QRect(cur)
-        self._morph_end_geom = QRect(nx, ny, nw, nh)
-        self._morph_anim.setStartValue(0.0)
-        self._morph_anim.setEndValue(1.0)
+        self._morph_start_geom = cur
+        self._morph_end_geom = target
         self._morph_anim.start()
 
     def _on_morph_step(self, t):
@@ -675,12 +667,14 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self.update()
 
     def _commit_hover_expand(self):
+        if self._press_pos is not None or self._hold_pill or self._menu_open or self.selector:
+            return
         if self.view_mode == 'auto' and self.hover and not self._hover_expanded:
             self._hover_expanded = True
             self._morph_to_state('expanded')
 
     def _commit_hover_collapse(self):
-        if self.view_mode == 'auto' and not self.hover and not self._menu_open and self.selector is None and not self.resize_state and not self.drag_offset:
+        if self.view_mode == 'auto' and not self.hover and not self._menu_open and self.selector is None and self._press_pos is None:
             if self._hover_expanded:
                 self._hover_expanded = False
                 self._tooltip.hide()
@@ -725,6 +719,26 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             )
         return base
 
+    def _set_hover(self, inside, force=False):
+        if self._press_pos is not None or self._menu_open or self.selector or (inside == self.hover and not force):
+            return
+        self.hover = inside
+        self._expand_timer.stop()
+        self._collapse_timer.stop()
+        if inside:
+            if self.view_mode == 'auto' and not self._hover_expanded and not self._hold_pill:
+                self._expand_timer.start(135)
+        else:
+            self._hold_pill = False
+            self._hover_target = None
+            self._tooltip.hide()
+            if self.view_mode == 'auto' and self._hover_expanded:
+                self._collapse_timer.start(360)
+        self.update()
+
+    def _hover_after_input(self):
+        self._set_hover(self.visible and self.app_active and self.geometry().contains(QCursor.pos()), force=True)
+
     def _update_appearance(self):
         if self.closed:
             return
@@ -735,20 +749,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 allowed.add(self.native_handle)
             inside = g.contains(QCursor.pos())
             fg_ok = self._demo_mode or (not self.host) or (self.desktop_colors.foreground() in allowed)
-            hover = inside and fg_ok
-            if hover != self.hover:
-                self.hover = hover
-                if hover:
-                    self._collapse_timer.stop()
-                    if self.view_mode == 'auto' and not self._hover_expanded:
-                        self._expand_timer.start(135)
-                else:
-                    self._expand_timer.stop()
-                    self._hover_target = None
-                    self._tooltip.hide()
-                    if self.view_mode == 'auto' and self._hover_expanded:
-                        self._collapse_timer.start(360)
-                self.update()
+            self._set_hover(inside and fg_ok)
             if self.skin == 'transparent' and time.monotonic() - self.color_sample_at >= 1.0:
                 self.color_sample_at = time.monotonic()
                 origin = self.screen().geometry().topLeft()
@@ -769,14 +770,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                         self.update()
                 else:
                     self.sample_valid = False
-        elif self.hover:
-            self.hover = False
-            self._hover_target = None
-            self._tooltip.hide()
-            self._expand_timer.stop()
-            if self.view_mode == 'auto' and self._hover_expanded:
-                self._collapse_timer.start(250)
-            self.update()
+        else:
+            self._set_hover(False)
 
     # --- Preference actions ---
     def set_skin(self, skin):
@@ -799,8 +794,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self.view_mode = mode
         self.minimal = mode == 'auto'
         self.compact = mode == 'compact'
-        if mode != 'auto':
-            self._hover_expanded = False
+        self._hold_pill = False
+        self._hover_expanded = mode == 'auto' and self.hover
         self.save_preferences()
         self._morph_to_state(self._target_display_state())
         self._show_toast(f'视图：{VIEW_MODES[mode].split("（")[0]}')
@@ -861,8 +856,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def _on_picker_closed(self):
         self.selector = None
-        if self.view_mode == 'auto' and not self.hover:
-            self._collapse_timer.start(260)
+        self._hover_after_input()
 
     def _sync_pulse_timer(self, active):
         if active:
@@ -884,20 +878,11 @@ class QtHUDWindow(QWidget, RuntimeEngine):
     def draw(self):
         snap = self.hud_snapshot()
         target = self._target_display_state()
-        lw, lh = self._compute_logical_size(target, snap)
-        scale = effective_scale(self.scale, lw, lh, self.host)
-        nw, nh = round(lw * scale), round(lh * scale)
-        if self._morph_anim.state() != QVariantAnimation.Running and not self.resize_state:
+        if self._morph_anim.state() == QVariantAnimation.Stopped and self._press_pos is None and not self._menu_open and self.selector is None:
             if target != self._display_state:
                 self._morph_to_state(target, snap)
-            elif (nw, nh) != (self.width, self.height):
-                old_w, old_h = self.width, self.height
-                self.logical_width, self.logical_height = lw, lh
-                self.render_scale = scale
-                self.width, self.height = nw, nh
-                x, y = anchored_morph_position(self.x(), self.y(), old_w, old_h, nw, nh, self._host_bounds())
-                self.setGeometry(x, y, nw, nh)
-                self._refresh_acrylic()
+            else:
+                self._sync_size_immediate(snap)
         state_key = (self.thread, self.loading)
         if state_key != self.last_render:
             self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
@@ -918,12 +903,31 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 return action, tip, rect
         return None, '', None
 
-    def mouseMoveEvent(self, event):
+    def _move_pointer(self, gp):
+        if not self._passed_drag_threshold:
+            if (gp - self._press_pos).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._passed_drag_threshold = True
+            if self.resize_state:
+                self._morph_anim.stop()
+            elif not self.pin and self._pressed_action in (None, 'chat-title', 'expand-pill'):
+                shown = self.geometry()
+                grab = self._press_pos - shown.topLeft()
+                self._morph_anim.stop()
+                if self.view_mode == 'auto':
+                    self._hover_expanded = False
+                    self._hold_pill = True
+                    self._target_geometry('pill', self.hud_snapshot())
+                # Preserve the point held by the mouse as the card becomes a pill.
+                self.drag_offset = (
+                    round(grab.x() * (self.width-1) / max(1, shown.width()-1)),
+                    round(grab.y() * (self.height-1) / max(1, shown.height()-1)),
+                )
+                self.setCursor(Qt.ClosedHandCursor)
         if self.resize_state:
             state = self.resize_state
             bw, bh = state['base']
             px, py = state['pointer']
-            gp = event.globalPosition().toPoint()
             sign = -1 if state['corner'] == 'nw' else 1
             delta = sign * ((gp.x() - px) * bw + (gp.y() - py) * bh) / (bw * bw + bh * bh)
             self.scale = normalize_scale(state['scale'] + delta)
@@ -942,13 +946,20 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self._toast_until = time.monotonic() + 1.0
             self.update()
             return
-        if self.drag_offset and not self.pin:
+        if self.drag_offset is not None:
             self.manual = True
-            gp = event.globalPosition().toPoint()
             x, y = gp.x() - self.drag_offset[0], gp.y() - self.drag_offset[1]
-            if self.host:
-                x, y = self.placement.move(self.host, x, y, self.width, self.height)
-            self.move(int(x), int(y))
+            x, y = self.placement.move(self._placement_frame(), x, y, self.width, self.height)
+            self.setGeometry(x, y, self.width, self.height)
+            self._refresh_acrylic()
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._press_pos is not None:
+            if event.buttons() & Qt.LeftButton:
+                self._move_pointer(event.globalPosition().toPoint())
+            else:
+                self.drag_end()
             return
 
         lpos = self._logical_pos(event.position())
@@ -976,53 +987,59 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.RightButton:
+            self.drag_end()
             self._show_context_menu(event.globalPosition().toPoint())
             return
         if event.button() != Qt.LeftButton:
             return
         self._tooltip.hide()
+        self._expand_timer.stop()
+        self._collapse_timer.stop()
+        if self._morph_anim.state() == QVariantAnimation.Running:
+            self._morph_anim.pause()
         lpos = self._logical_pos(event.position())
         action, _, _ = self._hit_test(lpos)
+        self._press_pos = event.globalPosition().toPoint()
+        self._pressed_action = action
+        self._last_body_click = False
+        self._passed_drag_threshold = False
         if action and action.startswith('resize-'):
             corner = action.removeprefix('resize-')
-            gp = event.globalPosition().toPoint()
-            self.drag_offset = None
+            gp = self._press_pos
+            shown = self.geometry()
             self.resize_state = dict(
                 corner=corner,
                 pointer=(gp.x(), gp.y()),
                 scale=self.render_scale,
-                origin=(self.x(), self.y()),
-                size=(self.width, self.height),
-                base=(self.logical_width, self.logical_height),
+                origin=(shown.x(), shown.y()),
+                size=(shown.width(), shown.height()),
+                base=(shown.width()/self.render_scale, shown.height()/self.render_scale),
             )
             self._refresh_acrylic(force_disable=True)
             self.setCursor(Qt.SizeFDiagCursor)
-            return
-        if action:
-            self._trigger_action(action)
-            return
-        # Click on collapsed pill immediately expands it
-        if self._display_state == 'pill' and self.view_mode == 'auto':
-            self._expand_timer.stop()
-            self._hover_expanded = True
-            self._morph_to_state('expanded')
-            if self.pin:
-                return
-        if not self.pin:
-            gp = event.globalPosition().toPoint()
-            self.drag_offset = (gp.x() - self.x(), gp.y() - self.y())
-            self.setCursor(Qt.ClosedHandCursor)
 
     def mouseDoubleClickEvent(self, event):
-        if event.button() != Qt.LeftButton:
-            return
-        lpos = self._logical_pos(event.position())
-        action, _, _ = self._hit_test(lpos)
-        if not action or action == 'expand-pill':
+        if event.button() == Qt.LeftButton and self._last_body_click:
+            self._last_body_click = False
             self.cycle_view_mode()
 
     def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or self._press_pos is None:
+            return
+        self._move_pointer(event.globalPosition().toPoint())
+        action = self._pressed_action
+        released, _, _ = self._hit_test(self._logical_pos(event.position()))
+        click = not self._passed_drag_threshold and self.resize_state is None and released == action
+        on_pill = self._display_state == 'pill'
         self.drag_end()
+        if click:
+            self._last_body_click = action in (None, 'expand-pill')
+            if action:
+                self._trigger_action(action)
+            elif on_pill:
+                self._trigger_action('expand-pill')
+        if not self.closed:
+            self._hover_after_input()
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.ControlModifier:
@@ -1036,37 +1053,35 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def enterEvent(self, event):
         if self.visible and self.app_active:
-            self.hover = True
-            self._collapse_timer.stop()
-            if self.view_mode == 'auto' and not self._hover_expanded:
-                self._expand_timer.start(120)
-            self.update()
+            self._set_hover(True)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         self._hover_target = None
         self._tooltip.hide()
-        if self._demo_mode or not self.host:
-            self.hover = False
-        if self.view_mode == 'auto' and self._hover_expanded and not self._menu_open:
-            self._expand_timer.stop()
-            self._collapse_timer.start(360)
+        if not self.geometry().contains(QCursor.pos()):
+            self._set_hover(False)
         self.update()
         super().leaveEvent(event)
 
     def drag_end(self, event=None):
+        if self._press_pos is None:
+            return
+        self._press_pos = None
+        self._pressed_action = None
         if self.resize_state:
             state = self.resize_state
             self.resize_state = None
-            if self.host and 'position' in state:
-                self.placement.move(self.host, *state['position'], self.width, self.height)
+            if 'position' in state:
+                self.placement.move(self._placement_frame(), *state['position'], self.width, self.height)
                 self.manual = True
-            self.save_preferences()
+                self.save_preferences()
             self._refresh_acrylic()
-            self.draw()
-        if self.drag_offset:
+        if self.drag_offset is not None:
             self.drag_offset = None
             self.save_preferences()
+        if self._morph_anim.state() == QVariantAnimation.Paused:
+            self._morph_anim.resume()
         self.setCursor(Qt.ArrowCursor)
 
     def _trigger_action(self, action):
@@ -1076,7 +1091,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.toggle_pin_view()
         elif action == 'pin':
             self.toggle_pin()
-        elif action == 'chat':
+        elif action in ('chat', 'chat-title', 'choose'):
             self.choose()
         elif action == 'retry':
             if self._demo_mode:
@@ -1088,12 +1103,15 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         elif action == 'close':
             self.close(manual=True)
         elif action == 'expand-pill':
+            self._hold_pill = False
             self._expand_timer.stop()
             self._hover_expanded = True
             self._morph_to_state('expanded')
 
     def _show_context_menu(self, global_pos: QPoint):
         self._tooltip.hide()
+        self._expand_timer.stop()
+        self._collapse_timer.stop()
         self._menu_open = True
         theme = self._active_theme()
         border_c = QColor(theme['border'])
@@ -1169,10 +1187,13 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
         menu.addSeparator()
         menu.addAction('暂停此对话浮窗').triggered.connect(lambda: self.close(manual=True))
-        menu.exec(global_pos)
-        self._menu_open = False
-        if self.view_mode == 'auto' and not self.hover:
-            self._collapse_timer.start(300)
+        try:
+            menu.exec(global_pos)
+        finally:
+            self._menu_open = False
+            menu.deleteLater()
+            if not self.closed:
+                self._hover_after_input()
 
     # --- Rendering helpers ---
     def _tone_color(self, theme, tone):
@@ -1482,7 +1503,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         tb_left = self._draw_toolbar(p, w, 11.0, theme, show_all=True)
 
         title_rect = QRectF(29.0, 11.0, max(50.0, tb_left - 35.0), 22.0)
-        self._hit_regions.append((title_rect, 'chat', '点击切换或跟随对话'))
+        self._hit_regions.append((title_rect, 'chat-title', '单击切换对话，解锁后可拖动'))
         p.setFont(self._font(11.5, medium=True))
         p.setPen(QColor(theme['fg']))
         prefix = '' if snap['header']['follow'] else '固定 · '
@@ -1565,9 +1586,9 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             title_right = mrect.left() - 6.0
 
         title_rect = QRectF(pad + 14.0, 12.0, max(52.0, title_right - (pad + 14.0)), 22.0)
-        self._hit_regions.append((title_rect, 'chat', '点击切换或跟随对话'))
+        self._hit_regions.append((title_rect, 'chat-title', '单击切换对话，解锁后可拖动'))
         p.setFont(self._font(12, medium=True))
-        p.setPen(QColor(theme['accent'] if self._hover_target == 'chat' else theme['fg']))
+        p.setPen(QColor(theme['accent'] if self._hover_target == 'chat-title' else theme['fg']))
         prefix = '' if snap['header']['follow'] else '固定 · '
         title_txt = QFontMetricsF(p.font()).elidedText(prefix + snap['header']['chat_title'], Qt.ElideRight, title_rect.width())
         p.drawText(title_rect, Qt.AlignVCenter | Qt.AlignLeft, title_txt)

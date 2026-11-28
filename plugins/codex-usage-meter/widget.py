@@ -99,7 +99,7 @@ class RuntimeEngine:
         self.attached = False
         self.manual = False
         self.ever_matched = False
-        self.placement = OverlayPlacement(prefs['position'])
+        self.placement = OverlayPlacement(prefs['position'], prefs.get('position_size'))
         self.auto_position = None
         self.last_position = None
         self.rate = None
@@ -356,11 +356,14 @@ class RuntimeEngine:
     def position(self, frame):
         if self.drag_offset or self.resize_state:
             return
-        x, y = self.placement.position(frame, self.width, self.height)
+        x, y = self._position_for_size(frame, self.width, self.height)
         self.auto_position = (x, y)
         self.manual = self.placement.is_manual(frame)
         if self._ui_pos() != (x, y):
             self._ui_move(x, y)
+
+    def _position_for_size(self, frame, width, height):
+        return self.placement.position(frame, width, height)
 
     def capture_loop(self):
         delay = 1
@@ -878,6 +881,7 @@ class RuntimeEngine:
                 self.placement.current_offset(self.host),
                 self.scale,
                 view_mode=getattr(self, 'view_mode', 'auto'),
+                position_size=self.placement.reference_size(self.host),
             )
         except OSError:
             self.status = '外观已应用，偏好文件暂时不可写'
@@ -928,10 +932,13 @@ class Widget(RuntimeEngine):
         )
         self.canvas = ScaledCanvas(self.root, bg=KEY, highlightthickness=0, borderwidth=0)
         self.canvas.pack(fill='both', expand=True)
+        self._press_origin = None
+        self._pressed_button = None
+        self._drag_moved = False
         self.canvas.bind('<ButtonPress-1>', self.drag_start)
         self.canvas.bind('<B1-Motion>', self.drag)
         self.canvas.bind('<ButtonRelease-1>', self.drag_end)
-        self.canvas.bind('<Double-Button-1>', lambda e: self.cycle_view())
+        self.canvas.bind('<Double-Button-1>', self.double_click)
         self.canvas.bind('<Motion>', self.pointer_motion)
         self.canvas.bind('<Button-3>', self.context)
         self.root.bind('<Escape>', lambda e: self.toggle())
@@ -1383,6 +1390,10 @@ class Widget(RuntimeEngine):
 
     def drag_start(self, event):
         tags = self.canvas.gettags('current')
+        self._press_origin = event.x_root, event.y_root
+        self._last_drag_point = self._press_origin
+        self._pressed_button = None
+        self._drag_moved = False
         corner = next((tag.removeprefix('resize-') for tag in tags if tag.startswith('resize-')), None)
         if corner:
             self.drag_offset = None
@@ -1400,9 +1411,7 @@ class Widget(RuntimeEngine):
         button = next((tag[7:] for tag in tags if tag.startswith('button-')), None)
         if button is not None:
             self.drag_offset = None
-            command = self.button_actions.get(button)
-            if command:
-                command()
+            self._pressed_button = button
             return 'break'
         if self.pin:
             self.drag_offset = None
@@ -1417,6 +1426,14 @@ class Widget(RuntimeEngine):
         self.last_position = position
 
     def drag(self, event):
+        if self._press_origin is None:
+            return
+        if not self._drag_moved:
+            px, py = self._press_origin
+            if abs(event.x_root-px) + abs(event.y_root-py) < max(4, round(5*self.render_scale)):
+                return
+            self._drag_moved = True
+        self._last_drag_point = event.x_root, event.y_root
         if self.resize_state:
             state = self.resize_state
             bw, bh = state['base']
@@ -1444,6 +1461,18 @@ class Widget(RuntimeEngine):
             self.root.geometry(f'+{x}+{y}')
 
     def drag_end(self, event=None):
+        click = None
+        if event is not None and self._press_origin is not None:
+            if (self.drag_offset or self.resize_state) and self._last_drag_point != (event.x_root, event.y_root):
+                self.drag(event)
+            px, py = self._press_origin
+            distance = abs(event.x_root-px) + abs(event.y_root-py)
+            if self._pressed_button and not self._drag_moved and distance < max(4, round(5*self.render_scale)):
+                hits = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
+                if hits and 'button-' + self._pressed_button in self.canvas.gettags(hits[-1]):
+                    click = self.button_actions.get(self._pressed_button)
+        self._press_origin = None
+        self._pressed_button = None
         if self.resize_state:
             state = self.resize_state
             self.resize_state = None
@@ -1451,12 +1480,21 @@ class Widget(RuntimeEngine):
             if self.host and 'position' in state:
                 self.placement.move(self.host, *state['position'], self.width, self.height)
                 self.manual = True
-            self.save_preferences()
+            if 'position' in state:
+                self.save_preferences()
             self.draw()
         if self.drag_offset:
             self.drag_offset = None
-            self.save_preferences()
+            if self._drag_moved:
+                self.save_preferences()
         self.canvas.configure(cursor='')
+        if click:
+            click()
+
+    def double_click(self, event):
+        if not any(tag.startswith(('button-', 'resize-')) for tag in self.canvas.gettags('current')):
+            self.cycle_view()
+        return 'break'
 
     def pointer_motion(self, event):
         if self.resize_state or self.drag_offset:

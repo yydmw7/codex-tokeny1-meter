@@ -1,0 +1,185 @@
+"""Exercise mouse gestures, animation and host polling together on a real Qt HUD."""
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from placement import OverlayPlacement
+from skins import read_preferences
+
+if importlib.util.find_spec('PySide6'):
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+    from hud_qt import QtHUDWindow
+
+
+@unittest.skipUnless(importlib.util.find_spec('PySide6'), 'Qt HUD requires PySide6')
+class HUDInteractionTests(unittest.TestCase):
+    def setUp(self):
+        self.app = QApplication.instance() or QApplication([])
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        root = Path(self.folder.name)
+        self.w = QtHUDWindow(home=root/'home', data=root/'data', start_services=False)
+        self.addCleanup(self.w.meter.db.close)
+        self.addCleanup(self.w.close)
+        w = self.w
+        w.host = dict(hwnd=101, x=-4000, y=0, width=2048, height=1104,
+                      work=[-4000, 0, -1952, 1104], device_pixel_ratio=1.25)
+        w.placement = OverlayPlacement([2029, 879])
+        w.scale = 1.2222672202554166
+        w.pin = False
+        w.app_active = True
+        w.show_overlay()
+        self.pointer = w.geometry().center()
+        cursor = patch('hud_qt.QCursor')
+        cursor.start().pos.side_effect = lambda: self.pointer
+        self.addCleanup(cursor.stop)
+        self.app.processEvents()
+
+    def finish_animation(self):
+        anim = self.w._morph_anim
+        anim.setCurrentTime(anim.duration())
+        self.w.repaint()
+
+    def expand(self):
+        self.w._set_hover(True, force=True)
+        self.w._commit_hover_expand()
+        self.finish_animation()
+
+    def collapse(self):
+        self.w._set_hover(False, force=True)
+        self.w._commit_hover_collapse()
+        self.finish_animation()
+
+    def hit(self, action):
+        self.w.repaint()
+        rect = next(rect for rect, key, _ in self.w._hit_regions if key == action)
+        return self.w.mapToGlobal((rect.center()*self.w.render_scale).toPoint())
+
+    def mouse(self, kind, point):
+        w = self.w
+        self.pointer = point
+        button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+        buttons = Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+        event = QMouseEvent(kind, QPointF(w.mapFromGlobal(point)), QPointF(point), button, buttons, Qt.NoModifier)
+        QApplication.sendEvent(w, event)
+
+    def assert_stable(self, geometry):
+        w = self.w
+        for _ in range(3):
+            w.position(w.host)
+            w.draw()
+            self.assertEqual(w.geometry(), geometry)
+
+    def test_hover_polling_and_dynamic_content_always_return_to_same_pill(self):
+        w = self.w
+        for offset in ([2029, 879], [1240, 650], [20, 25], None):
+            with self.subTest(offset=offset):
+                w.placement = OverlayPlacement(offset)
+                self.collapse()
+                w.position(w.host)
+                pill = w.geometry()
+                self.expand()
+                self.assert_stable(w.geometry())
+                w.error = 'PermissionError'
+                w.draw()
+                self.assert_stable(w.geometry())
+                self.collapse()
+                self.assert_stable(pill)
+                w.error = None
+
+    def test_dragging_title_previews_drop_and_survives_release_polling_and_restart(self):
+        w = self.w
+        self.expand()
+        press = self.hit('chat-title')
+        with patch.object(w, 'choose') as choose:
+            self.mouse(QEvent.MouseButtonPress, press)
+            self.mouse(QEvent.MouseMove, press+QPoint(2, 1))
+            self.assertEqual(w._display_state, 'expanded')
+            drop = press+QPoint(-290, -145)
+            self.mouse(QEvent.MouseMove, drop)
+            preview = w.geometry()
+            self.assertEqual(w._display_state, 'pill')
+            self.assertTrue(preview.contains(drop))
+            self.mouse(QEvent.MouseButtonRelease, drop)
+            self.assert_stable(preview)
+            w._commit_hover_expand()
+            self.assertEqual(w._display_state, 'pill')
+            choose.assert_not_called()
+        self.collapse()
+        self.expand()
+        self.collapse()
+        self.assert_stable(preview)
+        prefs = read_preferences(w.preferences_path)
+        restored = OverlayPlacement(prefs['position'], prefs['position_size'])
+        size = (preview.width(), preview.height())
+        self.assertEqual(restored.anchored_position(w.host, *size, size), (preview.x(), preview.y()))
+        moved = dict(w.host, x=w.host['x']+15)
+        w.position(moved)
+        self.assertEqual(w.pos(), preview.topLeft()+QPoint(15, 0))
+
+    def test_release_activates_the_original_button_once_and_drag_away_cancels_it(self):
+        w = self.w
+        self.expand()
+        pos = self.hit('theme')
+        old = w.skin
+        self.mouse(QEvent.MouseButtonPress, pos)
+        self.assertEqual(w.skin, old)
+        self.mouse(QEvent.MouseMove, pos+QPoint(50, 35))
+        self.mouse(QEvent.MouseButtonRelease, pos)
+        self.assertEqual(w.skin, old)
+        self.mouse(QEvent.MouseButtonPress, pos)
+        self.mouse(QEvent.MouseButtonRelease, pos+QPoint(1, 0))
+        self.assertNotEqual(w.skin, old)
+        with patch.object(w, 'choose') as choose:
+            pos = self.hit('chat-title')
+            self.mouse(QEvent.MouseButtonPress, pos)
+            choose.assert_not_called()
+            self.mouse(QEvent.MouseButtonRelease, pos)
+            choose.assert_called_once()
+            w._trigger_action('choose')
+            self.assertEqual(choose.call_count, 2)
+
+    def test_drag_during_expansion_and_locked_drag(self):
+        w = self.w
+        w.hover = True
+        w._commit_hover_expand()
+        w._morph_anim.setCurrentTime(75)
+        w.repaint()
+        press = w.mapToGlobal(QPoint(32, w.geometry().height()//2))
+        self.mouse(QEvent.MouseButtonPress, press)
+        held = w.geometry()
+        w.position(w.host)
+        self.assertEqual(w.geometry(), held)
+        drop = press+QPoint(-150, 90)
+        self.mouse(QEvent.MouseButtonRelease, drop)  # Last motion may be coalesced.
+        self.assertEqual(w._display_state, 'pill')
+        self.assertTrue(w.geometry().contains(drop))
+        self.assert_stable(w.geometry())
+        w.pin = True
+        held = w.geometry()
+        press = held.center()
+        self.mouse(QEvent.MouseButtonPress, press)
+        self.mouse(QEvent.MouseMove, press+QPoint(-80, 40))
+        self.mouse(QEvent.MouseButtonRelease, press+QPoint(-80, 40))
+        self.assert_stable(held)
+
+    def test_context_menu_does_not_expand_a_pill_or_change_its_drop(self):
+        w = self.w
+        pill = w.geometry()
+        observed = []
+        def dismiss():
+            w._commit_hover_expand()
+            w.position(w.host)
+            w.draw()
+            observed.append((w._display_state, w.geometry()))
+            QApplication.activePopupWidget().close()
+        QTimer.singleShot(0, dismiss)
+        w._show_context_menu(pill.center())
+        self.assertEqual(observed, [('pill', pill)])
+        self.assert_stable(pill)

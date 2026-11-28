@@ -230,12 +230,15 @@ def read_preferences(path):
         pos = value.get('position')
         if isinstance(pos, list) and len(pos) == 2 and all(type(n) is int and abs(n) <= 100000 for n in pos):
             result['position'] = pos
+            size = value.get('position_size')
+            if isinstance(size, list) and len(size) == 2 and all(type(n) is int and 0 < n <= 100000 for n in size):
+                result['position_size'] = size
     except (OSError, ValueError, TypeError):
         pass
     return result
 
 
-def write_preferences(path, skin, minimal, compact, pin=True, position=None, scale=1.0, view_mode='auto'):
+def write_preferences(path, skin, minimal, compact, pin=True, position=None, scale=1.0, view_mode='auto', position_size=None):
     if skin not in SKINS:
         raise ValueError('Unknown skin')
     if view_mode not in VIEW_MODE_KEYS:
@@ -252,6 +255,8 @@ def write_preferences(path, skin, minimal, compact, pin=True, position=None, sca
         scale=normalize_scale(scale),
         view_mode=view_mode,
     )
+    if position is not None and position_size:
+        payload['position_size'] = list(position_size)
     tmp.write_text(json.dumps(payload), encoding='utf-8')
     tmp.replace(path)
 
