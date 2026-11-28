@@ -313,12 +313,10 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self.setMouseTracking(True)
         self.setWindowTitle('Codex 用量浮窗' + (' · 体验预览' if demo else (' · ' + thread[:8] if thread else '')))
 
-        self._hover_expanded = False
         self._menu_open = False
         self._press_pos = None
         self._pressed_action = None
         self._passed_drag_threshold = False
-        self._hold_pill = False
         self._last_body_click = False
         self._display_state = self._target_display_state()
         self._hit_regions: list[tuple[QRectF, str, str]] = []
@@ -383,7 +381,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self._demo_tick_timer.timeout.connect(self._on_demo_tick)
             self._demo_tick_timer.start()
             self.show_overlay()
-            self._show_toast('磨砂浮窗体验模式 · 悬停展开 / 右键切换演示态', 3.2)
+            self._show_toast('单击展开详情 · 右键切换演示状态', 3.2)
         elif start_services:
             if not self.start_background_services():
                 return
@@ -543,7 +541,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._expand_timer.stop()
         self._collapse_timer.stop()
         self._tooltip.hide()
-        self._hover_expanded = False
+        self.panel_open = False
         self._hold_pill = False
         self.hover = False
         self._morph_anim.stop()
@@ -592,7 +590,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             return 'expanded'
         if self.view_mode == 'compact':
             return 'compact'
-        return 'expanded' if self._hover_expanded else 'pill'
+        return 'expanded' if self.panel_open else 'pill'
 
     def _corner_radius(self):
         if self._display_state == 'pill':
@@ -685,16 +683,18 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self.update()
 
     def _commit_hover_expand(self):
-        if self._press_pos is not None or self._hold_pill or self._menu_open or self.selector:
+        if not self.hover_opens_panel or self._press_pos is not None or self._hold_pill or self._menu_open or self.selector:
             return
-        if self.view_mode in ('auto', 'floating') and self.hover and not self._hover_expanded:
-            self._hover_expanded = True
+        if self.view_mode in ('auto', 'floating') and self.hover and not self.panel_open:
+            self.panel_open = True
             self._morph_to_state('expanded')
 
     def _commit_hover_collapse(self):
+        if not self.hover_opens_panel:
+            return
         if self.view_mode in ('auto', 'floating') and not self.hover and not self._menu_open and self.selector is None and self._press_pos is None:
-            if self._hover_expanded:
-                self._hover_expanded = False
+            if self.panel_open:
+                self.panel_open = False
                 self._tooltip.hide()
                 self._morph_to_state('pill')
 
@@ -744,20 +744,20 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._expand_timer.stop()
         self._collapse_timer.stop()
         if inside:
-            if self.view_mode in ('auto', 'floating') and not self._hover_expanded and not self._hold_pill:
+            if self.hover_opens_panel and self.view_mode in ('auto', 'floating') and not self.panel_open and not self._hold_pill:
                 self._expand_timer.start(135)
         else:
             self._hold_pill = False
             self._hover_target = None
             self._tooltip.hide()
-            if self.view_mode in ('auto', 'floating') and self._hover_expanded:
+            if self.hover_opens_panel and self.view_mode in ('auto', 'floating') and self.panel_open:
                 self._collapse_timer.start(360)
         self.update()
 
     def _pointer_inside(self):
         point = QCursor.pos()
         return self.geometry().contains(point) or bool(
-            self.composer_strip and self._hover_expanded and self.composer_strip.contains_anchor(point.x(), point.y()))
+            self.composer_strip and self.panel_open and self.composer_strip.contains_anchor(point.x(), point.y()))
 
     def _hover_after_input(self):
         self._set_hover(self.visible and self.app_active and self._pointer_inside(), force=True)
@@ -773,7 +773,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             inside = self._pointer_inside()
             fg_ok = self._demo_mode or (not self.host) or (self.desktop_colors.foreground() in allowed)
             self._set_hover(inside and fg_ok)
-            if self.skin == 'transparent' and (not self.composer_strip or self._hover_expanded) and time.monotonic() - self.color_sample_at >= 1.0:
+            if self.skin == 'transparent' and (not self.composer_strip or self.panel_open) and time.monotonic() - self.color_sample_at >= 1.0:
                 self.color_sample_at = time.monotonic()
                 origin = self.screen().geometry().topLeft()
                 ratio = self.devicePixelRatioF()
@@ -819,7 +819,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self.compact = mode == 'compact'
         self._hold_pill = False
         self.refresh_composer_strip()
-        self._hover_expanded = self.minimal and self.hover
+        self.panel_open = self.minimal and self.hover and self.hover_opens_panel
         self.save_preferences()
         self._morph_to_state(self._target_display_state())
         self._show_toast(f'视图：{VIEW_MODES[mode].split("（")[0]}')
@@ -940,7 +940,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 grab = self._press_pos - shown.topLeft()
                 self._morph_anim.stop()
                 if self.view_mode in ('auto', 'floating'):
-                    self._hover_expanded = False
+                    self.panel_open = False
                     self._hold_pill = True
                     self._target_geometry('pill', self.hud_snapshot())
                 # Preserve the point held by the mouse as the card becomes a pill.
@@ -1130,8 +1130,13 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         elif action == 'expand-pill':
             self._hold_pill = False
             self._expand_timer.stop()
-            self._hover_expanded = True
+            self.panel_open = True
             self._morph_to_state('expanded')
+        elif action == 'collapse':
+            self._hold_pill = True
+            self._expand_timer.stop()
+            self.panel_open = False
+            self._morph_to_state('pill')
 
     def _show_context_menu(self, global_pos: QPoint):
         self._tooltip.hide()
@@ -1169,6 +1174,12 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         act_retry = menu.addAction('重新读取当前对话数据')
         act_retry.triggered.connect(self.retry_read)
         menu.addSeparator()
+
+        panel_sub = menu.addMenu('面板设置')
+        hover = panel_sub.addAction('悬停打开详情面板')
+        hover.setCheckable(True)
+        hover.setChecked(self.hover_opens_panel)
+        hover.toggled.connect(self.set_hover_opens_panel)
 
         view_sub = menu.addMenu('视图模式')
         vg = QActionGroup(view_sub)
@@ -1336,6 +1347,9 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             p.drawLine(QPointF(cx - 4.8, cy - 3.2), QPointF(cx + 4.8, cy - 3.2))
             p.drawLine(QPointF(cx - 4.8, cy), QPointF(cx + 3.2, cy))
             p.drawLine(QPointF(cx - 4.8, cy + 3.2), QPointF(cx + 1.6, cy + 3.2))
+        elif kind == 'collapse':
+            p.drawLine(QPointF(cx - 4, cy - 2), QPointF(cx, cy + 2))
+            p.drawLine(QPointF(cx, cy + 2), QPointF(cx + 4, cy - 2))
         elif kind == 'close':
             d = 3.6
             p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
@@ -1373,7 +1387,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             ('view', '取消固定，回到自动胶囊' if pinned_open else '固定完整面板常驻', pinned_open),
             ('pin', '位置已锁定（点击解锁拖拽）' if self.pin else '位置已解锁（拖动空白处移动）', self.pin),
             ('chat', '切换或跟随对话', not self.follow),
-            ('close', '暂停显示浮窗', False),
+            ('collapse', '收起详情面板', False) if self.view_mode in ('auto', 'floating')
+            else ('close', '暂停显示浮窗', False),
         ]
         if not show_all:
             items = items[-2:]
@@ -1469,17 +1484,10 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         font.setPixelSize(13)
         p.setFont(font)
         metrics = QFontMetricsF(font)
-        ring_x, speed_x, total_x = strip.text_positions(metrics.horizontalAdvance(speed), metrics.horizontalAdvance(total))
-        primary, secondary, track, stroke = composer_inks(self.composer_background)
-        # One alpha level keeps the empty part of the layered HWND hoverable.
+        speed_x, total_x = strip.text_positions(metrics.horizontalAdvance(speed), metrics.horizontalAdvance(total))
+        primary, secondary = composer_inks(self.composer_background)
+        # The almost transparent fill makes the entire text row clickable.
         p.fillRect(QRectF(0, 0, w, h), _qcolor(self.composer_background, 1))
-        ring = QRectF(ring_x+1, h/2-5, 10, 10)
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(track), 2))
-        p.drawEllipse(ring)
-        p.setPen(QPen(QColor(stroke), 2, Qt.SolidLine, Qt.FlatCap))
-        angle = 90 - math.degrees(self._pulse_phase) if snap['header']['pulse'] else 90
-        p.drawArc(ring, round(angle*16), -260*16)
         baseline = h/2 + metrics.capHeight()/2
         p.setPen(QColor(primary))
         p.drawText(QPointF(speed_x, baseline), speed)
@@ -1541,7 +1549,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
         # Subtle expand chevron on right
         chev_rect = QRectF(w - 26.0, 8.0, 18.0, h - 16.0)
-        self._hit_regions.append((chev_rect, 'expand-pill', '悬停或点击展开详细面板'))
+        self._hit_regions.append((chev_rect, 'expand-pill', '单击展开详情面板'))
         p.setPen(QPen(_qcolor(theme['muted'], 185), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         cx, cy2 = chev_rect.center().x(), chev_rect.center().y()
         p.drawLine(QPointF(cx - 3.2, cy2 + 1.5), QPointF(cx, cy2 - 1.8))
@@ -1885,6 +1893,26 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 p.restore()
                 y += 36.0
 
+        cost = snap['cost']
+        p.setFont(self._font(11, medium=True))
+        p.setPen(QColor(theme['fg']))
+        p.drawText(QRectF(pad, y, w-2*pad, 17), Qt.AlignVCenter, '费用估算 · 人民币')
+        for i, (label, value) in enumerate((('本轮', cost['turn']), ('本对话', cost['session']))):
+            col = (w-2*pad)/2
+            rect = QRectF(pad+i*col, y+19, col-2, 18)
+            p.setFont(self._font(11, medium=True))
+            p.drawText(rect, Qt.AlignVCenter, f'{label}  {value}')
+        p.setFont(self._font(9.5))
+        p.setPen(QColor(theme['muted']))
+        basis = 'Codex 企业公开价 · ' + ('汇率 ' + cost['fx_date'] if cost['fx_date'] else '等待汇率')
+        p.drawText(QRectF(pad, y+39, w-2*pad, 14), Qt.AlignVCenter, basis)
+        if cost['note']:
+            note_rect = QRectF(pad, y+53, w-2*pad, 14)
+            note = QFontMetricsF(p.font()).elidedText(cost['note'], Qt.ElideRight, note_rect.width())
+            p.drawText(note_rect, Qt.AlignVCenter, note)
+            self._hit_regions.append((note_rect, 'cost-note', cost['note']))
+        y += 68
+
         # 5) Actionable Feedback Banner (only when needed)
         if snap['feedback']['visible']:
             self._draw_feedback_banner(p, w, y + 4.0, snap, theme)
@@ -1915,6 +1943,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         # During morph animation, smoothly cross-clip/paint the target or pill cleanly
         if self.composer_strip and self._display_state == 'pill':
             self._paint_composer_strip(p, w, h, snap)
+            self._hit_regions.append((QRectF(0, 0, w, h), 'expand-pill', ''))
         elif self._display_state == 'pill' or h < 72.0:
             self._paint_pill(p, w, h, snap, theme)
         elif self._display_state == 'compact':

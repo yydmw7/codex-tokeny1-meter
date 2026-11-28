@@ -12,6 +12,7 @@ import time
 from copy import deepcopy
 from heapq import nlargest
 from catalog import foreign_rollout_name
+from costs import price_identity
 
 FIELDS=('input_tokens','cached_input_tokens','cache_write_input_tokens','output_tokens','reasoning_output_tokens','total_tokens')
 
@@ -50,17 +51,46 @@ class SessionTelemetry:
         self.previous_native=None;self.file_signatures={}
         self.recent_revision=0;self.recent_cache=None;self.recent_cache_revision=-1
         self.read_warning=None
+        self.price_epoch = object()
+        self.price_revision = 0
+        self.price_models = set()
+        self.model_at = None
+        self.price_total = self.price_total_at = None
 
     def _turn(self,ident):
         return self.turns.setdefault(ident,{'start':None,'end':None,'duration_ms':None,'failed':False,
                                          'fallback':zero(),'canonical':zero(),'requests':set(),'complete':False,
                                          'rejected_usage':False,'request_times':[],'reported_usage':None,'reported_at':None,
                                          'fallback_complete':True,'fallback_observed':False,'elapsed_anchor':None,
-                                         'revision':0,'performance_cache':None,'completion_conflict':False})
+                                         'revision':0,'performance_cache':None,'completion_conflict':False,
+                                         'price_contexts':[], 'price_requests':{}, 'price_fallback':[]})
 
     def _touch(self,row):
         row['revision']+=1;row['performance_cache']=None
+        self.price_revision += 1
         if row['complete']:self.recent_revision+=1
+
+    def _price_context(self, ident, p, at):
+        model, tier = price_identity(p)
+        if not model and not tier:
+            return
+        if model:
+            self.price_models.add(model)
+            if self.model_at is None or (at or 0) >= self.model_at:
+                self.model, self.model_at = model, at or 0
+        if ident:
+            row = self._turn(ident)
+            context = (at or 0, model, tier)
+            if context not in row['price_contexts']:
+                row['price_contexts'].append(context)
+                row['price_contexts'].sort(key=lambda item: item[0])
+                self.price_revision += 1
+
+    def _price_thread_total(self, total, at):
+        if total is not None and (self.price_total_at is None or (at or 0) >= self.price_total_at):
+            if self.price_total != total:
+                self.price_revision += 1
+            self.price_total, self.price_total_at = total, at or 0
 
     def _rebuild(self):
         replacement=SessionTelemetry(self.paths,self.session)
@@ -155,9 +185,14 @@ class SessionTelemetry:
             if prompt and not prompt.startswith(('<environment_context>','<external_codex_apps_open_page>')):
                 if len(re.sub(r'\s+','',prompt))>=12 or not self.prompt:self.prompt=prompt
             return
-        if typ=='turn_context':self.model=p.get('model') or self.model;return
+        if typ == 'turn_context':
+            self._price_context(p.get('turn_id') or context_turn or self.turn, p, at)
+            return
         if typ=='event_msg':
             kind=p.get('type');ident=p.get('turn_id') or context_turn or self.turn or 'unknown'
+            if kind == 'model_reroute' and p.get('to_model'):
+                self._price_context(ident, dict(p, model=p['to_model']), at)
+                return
             if kind in ('task_started','turn_started'):
                 row=self._turn(ident)
                 if at is not None:
@@ -184,6 +219,7 @@ class SessionTelemetry:
                 self.rate_limits=p['rate_limits'];self.rate_limits_at=at
             info=p.get('info') or {};total=usage(info.get('total_token_usage'));last=usage(info.get('last_token_usage'))
             if total is None:return
+            self._price_thread_total(total, at)
             if at is not None and (self.native_at is None or at>=self.native_at):
                 self.latest_native=total;self.native_at=at
                 self.totals=total;self.snapshot_at=at;self.snapshot_source='token_count.total_token_usage'
@@ -206,6 +242,9 @@ class SessionTelemetry:
             row['fallback_complete'] &= complete
             row['fallback_observed'] |= delta is not None
             if delta:
+                model, tier = price_identity(dict(info, **{k:p[k] for k in ('model', 'service_tier') if k in p}))
+                row['price_fallback'].append((delta, at, model, tier))
+                if model:self.price_models.add(model)
                 for k in FIELDS:row['fallback'][k]+=delta[k]
                 self.changed=True
             self._touch(row)
@@ -219,10 +258,18 @@ class SessionTelemetry:
             return
         rid=p.get('response_id') or hashlib.sha256(json.dumps([obj.get('timestamp'),values,ident],sort_keys=True).encode()).hexdigest()
         key=(ident,rid);row=self._turn(ident)
+        model, tier = price_identity(p)
+        if model:self.price_models.add(model)
         if key in self.requests:
             if self.requests[key]!=values:
                 self.rejected_records+=1;row['rejected_usage']=True;self._touch(row);return
+            old_at, old_model, old_tier = row['price_requests'][rid]
+            enriched = (old_at if old_at is not None else at, old_model or model, old_tier or tier)
+            if row['price_requests'][rid] != enriched:
+                row['price_requests'][rid] = enriched
+                self.price_revision += 1
         else:
+            row['price_requests'][rid] = (at, model, tier)
             self.requests[key]=values;row['requests'].add(rid)
             row['request_times'].append(at)
             for k in FIELDS:row['canonical'][k]+=values[k]
@@ -233,6 +280,7 @@ class SessionTelemetry:
             if row['reported_usage']!=reported:self._touch(row)
             row['reported_usage']=reported;row['reported_at']=at or 0
         total=usage(p.get('thread_token_usage'))
+        self._price_thread_total(total, at)
         if self.latest_native is None and total is not None:
             self.totals=total;self.snapshot_at=at;self.snapshot_source='token_usage_record.thread_token_usage'
 

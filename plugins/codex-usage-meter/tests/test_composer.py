@@ -18,7 +18,7 @@ def controls(left=260, right=700, top=730, height=28):
 
 class ComposerLayoutTests(unittest.TestCase):
     def test_strip_ink_matches_the_sampled_dark_toolbar_and_adapts_to_light(self):
-        self.assertEqual(composer_inks('#2e2e2e'), ('#fcfcfc', '#949494', '#3e3e3e', '#9c9c9c'))
+        self.assertEqual(composer_inks('#2e2e2e'), ('#fcfcfc', '#949494'))
         self.assertEqual(composer_inks('#ffffff')[0], '#0d0d0d')
 
     def test_occupied_buttons_split_the_slot_and_an_ambiguous_pair_is_rejected(self):
@@ -88,8 +88,10 @@ class ComposerWindowTests(unittest.TestCase):
             finally:
                 p.end()
             ink = {sample.pixelColor(x,y).name() for x in range(sample.width()) for y in range(sample.height())}
-            primary, secondary, _, stroke = composer_inks(bg)
-            self.assertTrue({primary, secondary, stroke}.issubset(ink))
+            primary, secondary = composer_inks(bg)
+            self.assertTrue({primary, secondary}.issubset(ink))
+            self.assertTrue(all(sample.pixelColor(x,y).name() == bg
+                                for x in range(55) for y in range(sample.height())))
             self.assertTrue(all(sample.pixelColor(x,0).name() == bg for x in range(sample.width())))
             self.assertTrue(all(sample.pixelColor(0,y).name() == bg for y in range(sample.height())))
 
@@ -118,6 +120,7 @@ class ComposerWindowTests(unittest.TestCase):
             try:
                 w.follow = False
                 w.placement = OverlayPlacement([30, 45])
+                w.set_hover_opens_panel(True)
                 for gap, width in [(440, 212), (155, 106)]:
                     w.accept_frames(self.frame(gap))
                     self.assertTrue(w.visible)
@@ -147,7 +150,7 @@ class ComposerWindowTests(unittest.TestCase):
                 w.meter.db.close()
 
     @unittest.skipUnless(os.name == 'nt', 'Windows Tk window')
-    def test_tk_displays_total_only_in_the_wide_strip_and_restores_it_after_hover(self):
+    def test_tk_displays_total_only_in_the_wide_strip_and_opens_from_its_click_target(self):
         from widget import Widget
         with tempfile.TemporaryDirectory() as folder, patch.object(Widget, 'start_background_services', return_value=False):
             root = Path(folder)
@@ -162,8 +165,14 @@ class ComposerWindowTests(unittest.TestCase):
                 self.assertEqual(painted(), ['-- tok/s'])
                 w.hover = True
                 w.draw()
+                self.assertEqual(painted(), ['-- tok/s'])
+                self.assertTrue(all('button-expand' in w.canvas.gettags(i) for i in w.canvas.find_all()))
+                w.button_actions['expand']()
                 self.assertIn('对话累计', painted())
                 w.hover = False
+                w.draw()
+                self.assertIn('费用估算 · 人民币', painted())
+                w.button_actions['collapse']()
                 w.accept_frames(self.frame(440))
                 self.assertIn('累计 —', painted())
                 w.accept_frames(self.frame(55))

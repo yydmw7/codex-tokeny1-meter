@@ -1,13 +1,13 @@
 {
   "name": "codex-usage-meter",
-  "version": "0.16.1",
-  "description": "在 Codex 输入栏显示本轮速度与累计 token，悬停展开对话统计和账户额度。",
+  "version": "0.17.0",
+  "description": "在 Codex 输入栏显示本轮速度与累计 token，单击展开对话统计、额度和人民币费用估算。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "requires_local_executor": true,
   "interface": {
     "displayName": "Codex 悬浮 HUD 用量浮窗",
-    "shortDescription": "输入栏显示速度与累计用量，悬停查看本轮明细和额度",
+    "shortDescription": "输入栏显示速度与累计用量，单击查看用量、额度和费用估算",
     "brandColor": "#38BDF8"
   }
 }

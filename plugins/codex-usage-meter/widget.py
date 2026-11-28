@@ -14,6 +14,7 @@ from tkinter import ttk
 from accounts import AccountBoundary, snapshot
 from catalog import CatalogRefresh, read_catalog
 from composer import ComposerStrip, composer_inks, free_composer_slot
+from costs import estimate
 from hud_model import (
     VIEW_MODES,
     build_hud_snapshot,
@@ -31,6 +32,7 @@ from native_window import (
 )
 from pixel import CARD, FG, LINE, digit_cells, digits
 from placement import OverlayPlacement
+from pricing import PriceCatalog
 from rate_filter import StableRate
 from routing import IPCMonitor, resolve_thread
 from sizing import ScaledCanvas, effective_scale, normalize_scale
@@ -83,6 +85,12 @@ class RuntimeEngine:
         self.minimal = prefs['minimal']
         self.compact = prefs['compact']
         self.view_mode = normalize_view_mode(prefs.get('view_mode'), self.minimal, self.compact)
+        self.hover_opens_panel = prefs['hover_opens_panel']
+        self.panel_open = False
+        self._hold_pill = False
+        self.price_catalog = PriceCatalog(self.meter.data)
+        self.fetch_prices = False
+        self.cost_key = self.cost = None
         self.pin = prefs['pin']
         self.scale = prefs['scale']
         self.render_scale = self.scale
@@ -209,6 +217,7 @@ class RuntimeEngine:
             self.open_requests = WidgetRequests(self.meter.home)
         self.monitor = IPCMonitor(lambda value: self.q.put(('ipc', value)))
         self.monitor.start()
+        self.fetch_prices = True
         if os.name == 'nt':
             threading.Thread(target=self.capture_loop, daemon=True).start()
         threading.Thread(target=self.initialize, args=(self.catalog_cache,), daemon=True).start()
@@ -310,6 +319,7 @@ class RuntimeEngine:
         self.current_turn = None
         self.last_exact = None
         self.status = '读取当前对话数据中'
+        self.cost_key = self.cost = None
         self.draw()
 
         def work():
@@ -616,6 +626,8 @@ class RuntimeEngine:
         try:
             self.performance = self.tail.performance()
             self.recent = self.tail.recent_average()
+            if isinstance(self.tail, SessionTelemetry):
+                self.sync_costs(self.tail)
         finally:
             lock.release()
         kind = self.performance['kind']
@@ -629,6 +641,16 @@ class RuntimeEngine:
             'completed_turn': '完成轮次吞吐 · 正式耗时已校准',
             'unavailable': '等待有效用量与耗时 · 未知不填零',
         }[kind]
+
+    def sync_costs(self, tail):
+        catalog = self.price_catalog
+        if self.fetch_prices:
+            catalog.refresh(tail.price_models, tail.model)
+        state = catalog.state
+        key = (tail.price_epoch, tail.price_revision, tail.turn, state)
+        if key != self.cost_key:
+            self.cost = estimate(tail, state)
+            self.cost_key = key
 
     def refresh_official(self):
         value = (
@@ -661,6 +683,7 @@ class RuntimeEngine:
         self.error = None
         self.loading = True
         self.route_status = '登录状态变化 · 正在重新识别'
+        self.cost_key = self.cost = None
         self.ipc = {'connected': False, 'ids': []}
         self.notice = None
         self.catalog_cache = CatalogRefresh(self.meter.home)
@@ -776,6 +799,7 @@ class RuntimeEngine:
             recent=self.recent,
             total=self.total,
             windows=self.windows,
+            cost=self.cost if self.tail else None,
         )
 
     def build_status_payload(self, geometry_str=''):
@@ -786,6 +810,9 @@ class RuntimeEngine:
             'status': self.status,
             'ui_backend': getattr(self, 'ui_backend', 'tk'),
             'view_mode': getattr(self, 'view_mode', 'auto'),
+            'hover_opens_panel': self.hover_opens_panel,
+            'panel_open': self.panel_open or self.view_mode == 'expanded',
+            'estimated_cost_cny': self.cost if self.tail and not self.loading else None,
             'composer_strip': (
                 {'x': self.composer_strip.x, 'y': self.composer_strip.y,
                  'size': self.composer_strip.size, 'show_total': self.composer_strip.logical_width == ComposerStrip.wide}
@@ -918,9 +945,14 @@ class RuntimeEngine:
                 self.scale,
                 view_mode=getattr(self, 'view_mode', 'auto'),
                 position_size=self.placement.reference_size(self.host),
+                hover_opens_panel=self.hover_opens_panel,
             )
         except OSError:
             self.status = '外观已应用，偏好文件暂时不可写'
+
+    def set_hover_opens_panel(self, enabled):
+        self.hover_opens_panel = bool(enabled)
+        self.save_preferences()
 
     def shutdown_background(self, manual=False):
         self.exit_code = 10 if manual else 0
@@ -990,6 +1022,11 @@ class Widget(RuntimeEngine):
         self.menu = tk.Menu(self.root, tearoff=False, bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG)
         self.menu.add_command(label='重新读取当前对话数据', command=self.retry_read)
         self.menu.add_separator()
+        self.panel_menu = tk.Menu(self.menu, tearoff=False)
+        self.hover_open_var = tk.BooleanVar(value=self.hover_opens_panel)
+        self.panel_menu.add_checkbutton(label='悬停打开详情面板', variable=self.hover_open_var,
+                                        command=lambda: self.set_hover_opens_panel(self.hover_open_var.get()))
+        self.menu.add_cascade(label='面板设置', menu=self.panel_menu)
         self.view_menu = tk.Menu(self.menu, tearoff=False)
         self.view_var = tk.StringVar(value=self.view_mode)
         for ident, label in VIEW_MODES.items():
@@ -1034,6 +1071,8 @@ class Widget(RuntimeEngine):
         self.menu.add_command(label='退出此对话浮窗', command=lambda: self.close(manual=True))
 
         self.button_actions = {
+            'expand': lambda: self.set_panel_open(True),
+            'collapse': lambda: self.set_panel_open(False),
             'theme': self.cycle_skin,
             'mode': lambda: self.set_minimal(not self.minimal),
             'pin': self.toggle_pin,
@@ -1071,6 +1110,7 @@ class Widget(RuntimeEngine):
     def _ui_hide(self):
         self.root.withdraw()
         self.hover = False
+        self.panel_open = self._hold_pill = False
         self.visible = False
 
     def _ui_pos(self):
@@ -1169,7 +1209,13 @@ class Widget(RuntimeEngine):
             if hover != self.hover:
                 self.hover = hover
                 changed = True
-            if self.skin == 'transparent' and (not self.composer_strip or self.hover) and time.monotonic() - self.color_sample_at >= 1:
+            if not hover:
+                self._hold_pill = False
+            if self.hover_opens_panel and self.view_mode in ('auto', 'floating') and not self._hold_pill:
+                if self.panel_open != hover:
+                    self.panel_open = hover
+                    changed = True
+            if self.skin == 'transparent' and (not self.composer_strip or self.panel_open) and time.monotonic() - self.color_sample_at >= 1:
                 self.color_sample_at = time.monotonic()
                 valid = 0
                 self.sample_count = 0
@@ -1252,9 +1298,8 @@ class Widget(RuntimeEngine):
         self._place_composer((strip.x, strip.y), *strip.size)
         speed = snap['turn']['speed_value'] + ' tok/s'
         total = '累计 ' + snap['session']['total_text'] if strip.logical_width == strip.wide else ''
-        angle = 90 - int(time.monotonic()*4) % 16 * 22.5 if snap['header']['pulse'] else 90
         bg = self.composer_background
-        paint = ('composer', speed, total, strip.logical_width, strip.scale, bg, angle)
+        paint = ('composer', speed, total, strip.logical_width, strip.scale, bg)
         if paint == getattr(self, 'last_paint', None):
             return
         self.canvas.delete('all')
@@ -1265,15 +1310,13 @@ class Widget(RuntimeEngine):
         physical_font = (font[0], -round(13*strip.scale))
         speed_width = self.root.tk.call('font', 'measure', physical_font, speed) / strip.scale
         total_width = self.root.tk.call('font', 'measure', physical_font, total) / strip.scale
-        ring_x, speed_x, total_x = strip.text_positions(speed_width, total_width)
-        primary, secondary, track, stroke = composer_inks(bg)
-        self.canvas.create_rectangle(0, 0, w, h, fill=bg, outline='')
-        ring = (ring_x+1, h/2-5, ring_x+11, h/2+5)
-        self.canvas.create_oval(*ring, outline=track, width=2)
-        self.canvas.create_arc(*ring, start=angle, extent=-260, style='arc', outline=stroke, width=2)
-        self.canvas.create_text(speed_x, h/2, text=speed, font=font, fill=primary, anchor='w')
+        speed_x, total_x = strip.text_positions(speed_width, total_width)
+        primary, secondary = composer_inks(bg)
+        hit = ('button-expand',)
+        self.canvas.create_rectangle(0, 0, w, h, fill=bg, outline='', tags=hit)
+        self.canvas.create_text(speed_x, h/2, text=speed, font=font, fill=primary, anchor='w', tags=hit)
         if total:
-            self.canvas.create_text(total_x, h/2, text=total, font=font, fill=secondary, anchor='w')
+            self.canvas.create_text(total_x, h/2, text=total, font=font, fill=secondary, anchor='w', tags=hit)
         self.last_paint = paint
 
     def draw(self):
@@ -1284,10 +1327,10 @@ class Widget(RuntimeEngine):
             self.history = self.history[-30:]
             self.last_render = state
         strip = self.composer_strip
-        if strip and not self.hover:
+        if strip and not self.panel_open:
             self._draw_composer_strip(strip, snap)
             return
-        minimal = self.minimal and not strip
+        minimal = self.minimal and not strip and not self.panel_open
         compact_view = self.compact and not strip
         full = not minimal and not compact_view
         feedback = self.feedback_line()
@@ -1311,7 +1354,7 @@ class Widget(RuntimeEngine):
             )
         self.logical_width = 236 if minimal else 326
         self.feedback_height = 38 if feedback else 0
-        base_height = 100 if minimal else (120 if compact_view else 264 + (24 if len(windows) >= 2 else 0))
+        base_height = 100 if minimal else (120 if compact_view else 314 + 24 * len(windows))
         self.logical_height = base_height + self.feedback_height
         self.render_scale = effective_scale(self.scale, self.logical_width, self.logical_height, self.host)
         if strip:
@@ -1341,6 +1384,7 @@ class Widget(RuntimeEngine):
             feedback,
             usage,
             quota,
+            tuple(snap['cost'].get(k) for k in ('turn', 'session', 'fx_date', 'note')),
             snap['header']['model'],
             snap['header']['chat_title'],
             snap['turn']['duration_text'],
@@ -1400,7 +1444,7 @@ class Widget(RuntimeEngine):
             buttons = [('theme', '◐'), ('mode', '▫' if minimal else '▪'), ('pin', '锁' if self.pin else '移')]
             if not minimal:
                 buttons.append(('fold', '+' if self.compact else '−'))
-            buttons.append(('close', '×'))
+            buttons.append(('collapse', '⌄') if self.panel_open else ('close', '×'))
             for i, (action, label) in enumerate(buttons):
                 self.button(w - 12 - (len(buttons) - i) * 23, action, label)
         else:
@@ -1458,11 +1502,11 @@ class Widget(RuntimeEngine):
 
         self.text(16, 184 + dy, f'总输入 {values[2]}  ·  缓存 {values[3]}', 10, usage['faint'])
         self.canvas.create_line(16, 204 + dy, w - 16, 204 + dy, fill=ink['dim'])
+        self.text(16, 214 + dy, '账户额度', 11, ink['muted'])
         if not quota:
-            self.text(16, 214 + dy, '账户额度', 11, ink['muted'])
             self.text(w - 28, 214 + dy, '等待快照' if self.loading else '暂无快照', 11, ink['muted'], anchor='ne')
         for i, q in enumerate(snap['quotas']):
-            y = 214 + dy + 24 * i
+            y = 235 + dy + 24 * i
             bar_color = ink.get(
                 {'critical': 'danger', 'warn': 'warn'}.get(q['alert_level'], 'accent'), ink['accent']
             )
@@ -1472,6 +1516,16 @@ class Widget(RuntimeEngine):
             if rem is not None and rem > 0:
                 self.canvas.create_rectangle(96, y + 7, 96 + round(min(100, rem) * 0.96), y + 11, fill=bar_color, outline='')
             self.text(w - 28, y, q['remaining_text'], 11, bar_color if q['alert_level'] != 'ok' else ink['fg'], anchor='ne')
+
+        cost = snap['cost']
+        y = 236 + dy + 24 * len(quota)
+        self.text(16, y, '费用估算 · 人民币', 11, ink['muted'])
+        self.text(16, y+17, '本轮  ' + cost['turn'], 12, ink['fg'])
+        self.text(col2, y+17, '本对话  ' + cost['session'], 12, ink['fg'])
+        basis = 'Codex 企业公开价 · ' + ('汇率 ' + cost['fx_date'] if cost['fx_date'] else '等待汇率')
+        self.text(16, y+36, basis, 10, ink['muted'])
+        if cost['note']:
+            self.text(16, y+50, cost['note'], 10, ink['muted'], width=w-32)
 
     def drag_start(self, event):
         tags = self.canvas.gettags('current')
@@ -1556,6 +1610,9 @@ class Widget(RuntimeEngine):
                 hits = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
                 if hits and 'button-' + self._pressed_button in self.canvas.gettags(hits[-1]):
                     click = self.button_actions.get(self._pressed_button)
+            elif (not self._pressed_button and not self.resize_state and not self._drag_moved
+                  and distance < max(4, round(5*self.render_scale)) and self.view_mode == 'floating' and not self.panel_open):
+                click = self.button_actions.get('expand')
         self._press_origin = None
         self._pressed_button = None
         if self.resize_state:
@@ -1645,10 +1702,16 @@ class Widget(RuntimeEngine):
         self.save_preferences()
         self.draw()
 
+    def set_panel_open(self, opened):
+        self.panel_open = opened
+        self._hold_pill = not opened
+        self.draw()
+
     def set_view_mode(self, mode):
         if mode not in VIEW_MODES:
             return
         self.view_mode = mode
+        self.panel_open = self._hold_pill = False
         if hasattr(self, 'view_var'):
             self.view_var.set(mode)
         self.minimal = mode in ('auto', 'floating')

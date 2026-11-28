@@ -206,6 +206,7 @@ def read_preferences(path):
         position=None,
         scale=1.0,
         view_mode='auto',
+        hover_opens_panel=False,
     )
     try:
         value = json.loads(Path(path).read_text(encoding='utf-8'))
@@ -214,7 +215,7 @@ def read_preferences(path):
         if value.get('skin') in SKINS:
             result['skin'] = value['skin']
         result['scale'] = normalize_scale(value.get('scale', 1.0))
-        for key in ('minimal', 'compact', 'pin'):
+        for key in ('minimal', 'compact', 'pin', 'hover_opens_panel'):
             if type(value.get(key)) is bool:
                 result[key] = value[key]
         mode = value.get('view_mode')
@@ -238,7 +239,7 @@ def read_preferences(path):
     return result
 
 
-def write_preferences(path, skin, minimal, compact, pin=True, position=None, scale=1.0, view_mode='auto', position_size=None):
+def write_preferences(path, skin, minimal, compact, pin=True, position=None, scale=1.0, view_mode='auto', position_size=None, hover_opens_panel=False):
     if skin not in SKINS:
         raise ValueError('Unknown skin')
     if view_mode not in VIEW_MODE_KEYS:
@@ -254,6 +255,7 @@ def write_preferences(path, skin, minimal, compact, pin=True, position=None, sca
         position=position,
         scale=normalize_scale(scale),
         view_mode=view_mode,
+        hover_opens_panel=bool(hover_opens_panel),
     )
     if position is not None and position_size:
         payload['position_size'] = list(position_size)

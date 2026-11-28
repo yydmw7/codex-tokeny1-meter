@@ -1,16 +1,16 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "codex-usage-meter",
-  "version": "0.16.1",
-  "description": "在 Codex 输入栏显示本轮速度与累计 token，悬停展开对话统计和账户额度。",
+  "version": "0.17.0",
+  "description": "在 Codex 输入栏显示本轮速度与累计 token，单击展开对话统计、额度和人民币费用估算。",
   "license": "MIT",
   "extensions": {
     "com.openai": {
       "requires_local_executor": true,
       "interface": {
         "displayName": "Codex 悬浮 HUD 用量浮窗",
-        "shortDescription": "输入栏显示速度与累计用量，悬停查看本轮明细和额度",
-        "longDescription": "用量条停靠在当前 Codex 对话的权限按钮与模型选择器之间，宽度随可用空间调整。悬停查看本轮输出、耗时、推理占比、对话累计、缓存命中率和账户额度。支持独立浮窗、PySide6 与 Tkinter。",
+        "shortDescription": "输入栏显示速度与累计用量，单击查看用量、额度和费用估算",
+        "longDescription": "用量条停靠在当前 Codex 对话的权限按钮与模型选择器之间，宽度随可用空间调整。单击查看本轮输出、耗时、推理占比、对话累计、账户额度和人民币费用估算。面板设置可开启悬停展开。支持独立浮窗、PySide6 与 Tkinter。",
         "developerName": "Local Tools",
         "category": "Productivity",
         "capabilities": [

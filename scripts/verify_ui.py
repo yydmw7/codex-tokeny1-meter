@@ -174,7 +174,7 @@ def verify_qt():
                 w.rate = 54.8 if active else 42.2
                 w.windows = quota if quota is not None else normal_quota
                 w.hover = hover
-                w._hover_expanded = False
+                w.panel_open = False
                 w.set_view_mode(mode)
                 w._morph_anim.stop()
                 w._toast_text = ''

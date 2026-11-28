@@ -10,8 +10,8 @@ import time
 
 
 VIEW_MODES = {
-    'auto': '输入栏统计条（悬停展开）',
-    'floating': '独立悬浮胶囊（悬停展开）',
+    'auto': '输入栏统计条',
+    'floating': '独立悬浮胶囊',
     'compact': '常驻精简速率卡',
     'expanded': '常驻完整面板',
 }
@@ -273,6 +273,7 @@ def build_hud_snapshot(
     recent=None,
     total=None,
     windows=None,
+    cost=None,
     now_wall=None,
     now_mono=None,
 ):
@@ -401,6 +402,7 @@ def build_hud_snapshot(
         pill_secondary = dict(text=status_label, tone=status_tone, action=None)
 
     return dict(
+        cost=cost if cost and not loading else dict(turn='—', session='—', fx_date=None, note=''),
         header=dict(
             chat_title=chat_title,
             thread_short=str(thread)[:8] if thread else '',
@@ -463,7 +465,7 @@ def hud_dimensions(display_state, quota_count, has_feedback, has_sparkline=False
     quota_h = 46 if quota_count == 0 else 30 + quota_count * 36
     spark_h = 28 if has_sparkline else 0
     feedback_h = 40 if has_feedback else 0
-    return (348, 282 + spark_h + quota_h + feedback_h)
+    return (348, 346 + spark_h + quota_h + feedback_h)
 
 
 def anchored_morph_position(x, y, old_w, old_h, new_w, new_h, bounds=None):

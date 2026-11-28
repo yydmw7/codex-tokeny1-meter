@@ -47,6 +47,7 @@ class HUDInteractionTests(unittest.TestCase):
         self.w.repaint()
 
     def expand(self):
+        self.w.set_hover_opens_panel(True)
         self.w._set_hover(True, force=True)
         self.w._commit_hover_expand()
         self.finish_animation()
@@ -147,6 +148,7 @@ class HUDInteractionTests(unittest.TestCase):
 
     def test_drag_during_expansion_and_locked_drag(self):
         w = self.w
+        w.set_hover_opens_panel(True)
         w.hover = True
         w._commit_hover_expand()
         w._morph_anim.setCurrentTime(75)
@@ -168,6 +170,42 @@ class HUDInteractionTests(unittest.TestCase):
         self.mouse(QEvent.MouseMove, press+QPoint(-80, 40))
         self.mouse(QEvent.MouseButtonRelease, press+QPoint(-80, 40))
         self.assert_stable(held)
+
+    def test_single_click_is_default_and_open_panel_survives_pointer_exit(self):
+        w = self.w
+        self.assertFalse(w.hover_opens_panel)
+        w._set_hover(True, force=True)
+        w._commit_hover_expand()
+        self.assertFalse(w._expand_timer.isActive())
+        self.assertEqual(w._display_state, 'pill')
+        pos = w.geometry().center()
+        self.mouse(QEvent.MouseButtonPress, pos)
+        self.mouse(QEvent.MouseButtonRelease, pos)
+        self.finish_animation()
+        self.collapse()  # Just a pointer exit and its timer.
+        self.assertTrue(w.panel_open)
+        pos = self.hit('collapse')
+        self.mouse(QEvent.MouseButtonPress, pos)
+        self.mouse(QEvent.MouseButtonRelease, pos)
+        self.finish_animation()
+        self.assertEqual(w._display_state, 'pill')
+
+    def test_settings_menu_enables_and_persists_hover(self):
+        w = self.w
+        def change_setting():
+            menu = QApplication.activePopupWidget()
+            settings = next(action.menu() for action in menu.actions() if action.text() == '面板设置')
+            settings.actions()[0].trigger()
+            menu.close()
+        QTimer.singleShot(0, change_setting)
+        w._show_context_menu(w.geometry().center())
+        self.assertTrue(read_preferences(w.preferences_path)['hover_opens_panel'])
+        w._set_hover(True, force=True)
+        w._commit_hover_expand()
+        self.finish_animation()
+        self.assertTrue(w.panel_open)
+        self.collapse()
+        self.assertFalse(w.panel_open)
 
     def test_context_menu_does_not_expand_a_pill_or_change_its_drop(self):
         w = self.w

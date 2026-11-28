@@ -1,0 +1,182 @@
+from decimal import Decimal
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from costs import estimate, price_sample
+from pricing import FX_URL, RATE_URL, SPEED_URL, PriceCatalog, parse_fx, parse_prices, parse_speeds
+from telemetry import SessionTelemetry
+
+
+def price_table(model, rates):
+    header = '<tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>'
+    return '<table>' + header + '<tr>' + ''.join(f'<td>{v}</td>' for v in [model, *rates]) + '</tr></table>'
+
+
+def card(extra=''):
+    return ('Per 1 million input tokens. No long-context multiplier applies. '
+            '<h2>Chat models</h2>' + price_table('GPT A', ['$90', '$10', '$200']) +
+            '<h2>ChatGPT Work and Codex models</h2>' +
+            price_table('GPT A', ['$8', '$0.40', '$40']).replace('</table>', extra + '</table>') +
+            '<h2>Deep research</h2>' + price_table('GPT A', ['$20', '$10', '$200']))
+
+
+SPEEDS = r"""## Speed multipliers
+Fast
+| Model | Included usage | Credits / PAYG |
+| GPT A<br />GPT B | 2.5x | 2x |
+Ultrafast
+| Model | Included usage | Credits / PAYG |
+| GPT A | 6x | 3x\* / 6x |
+Eligible overages cost 3x the Standard rate through February 28, 2027. Both cost 6x starting March 1, 2027 (Pacific time).
+## Token rates
+There is no separate cache-write charge.
+"""
+FX = '<Envelope><Cube><Cube time="2026-11-27"><Cube currency="USD" rate="1.25"/><Cube currency="CNY" rate="8.75"/></Cube></Cube></Envelope>'
+ROW_B = '<tr><td>GPT B</td><td>$2</td><td>$0.1</td><td>$10</td></tr>'
+
+
+def state():
+    return ({'prices': {'data': parse_prices(card(ROW_B))}, 'speeds': {'data': parse_speeds(SPEEDS)},
+             'fx': {'data': parse_fx(FX)}}, frozenset())
+
+
+def usage(inp=1_000_000, cache=500_000, out=100_000):
+    return dict(input_tokens=inp, cached_input_tokens=cache, output_tokens=out,
+                reasoning_output_tokens=out//2, cache_write_input_tokens=inp-cache)
+
+
+class EstimationTests(unittest.TestCase):
+    def setUp(self):
+        self.tail = SessionTelemetry('unused', 'chat')
+        self.first = usage()
+        self.record('event_msg', dict(type='task_started', turn_id='a'), 0)
+        self.context('a', 'gpt-a', 1)
+
+    def record(self, kind, payload, second):
+        self.tail.consume(dict(type=kind, payload=payload, timestamp=f'2026-11-27T10:00:{second:02}Z'))
+
+    def context(self, turn, model, second, **extra):
+        self.record('turn_context', dict(turn_id=turn, model=model, effort='max', **extra), second)
+
+    def request(self, turn, rid, second, **extra):
+        self.record('token_usage_record', dict(thread_id='chat', turn_id=turn, response_id=rid, usage=self.first, **extra), second)
+
+    def test_mixed_turns_mirrors_and_explicit_request_model(self):
+        self.request('a', 'first', 2)
+        self.request('a', 'first', 2)
+        self.record('event_msg', dict(type='task_started', turn_id='b'), 3)
+        self.context('b', 'gpt-b', 4, service_tier='standard')
+        self.request('b', 'second', 5)
+        self.request('b', 'third', 6, model='gpt-a', service_tier='priority')
+        result = estimate(self.tail, state())
+        # GPT A = 0.5*8 + 0.5*0.4 + 0.1*40 = USD 8.20. USD/CNY = 7.
+        self.assertEqual(result['turn'], '¥129.15')
+        self.assertEqual(result['session'], '¥186.55')
+        self.assertEqual(result['models'], ['gpt-a', 'gpt-b'])
+        self.assertIn('未记速度按标准档', result['note'])
+
+    def test_model_switch_within_one_turn_uses_time_of_each_request(self):
+        self.request('a', 'first', 2)
+        self.context('a', 'gpt-b', 4)
+        self.request('a', 'second', 5)
+        self.request('a', 'late_mirror', 3)
+        self.assertEqual(estimate(self.tail, state())['turn'], '¥129.15')
+
+    def test_native_and_request_counters_never_charge_the_same_tokens_twice(self):
+        self.record('event_msg', dict(type='token_count', info={'total_token_usage': self.first, 'last_token_usage': self.first}), 2)
+        self.request('a', 'first', 3, thread_token_usage=self.first)
+        self.request('a', 'second', 4, thread_token_usage=usage(2_000_000, 1_000_000, 200_000))
+        self.assertEqual(estimate(self.tail, state())['session'], '¥114.80')
+
+    def test_legacy_deltas_price_each_model_and_surface_a_truncated_start(self):
+        self.record('event_msg', dict(type='token_count', info={'total_token_usage': self.first, 'last_token_usage': self.first}), 2)
+        self.record('event_msg', dict(type='task_started', turn_id='b'), 3)
+        self.context('b', 'gpt-b', 4)
+        self.record('event_msg', dict(type='token_count', info={'total_token_usage': usage(2_000_000, 1_000_000, 200_000),
+                                                                'last_token_usage': self.first}), 5)
+        result = estimate(self.tail, state())
+        self.assertEqual((result['turn'], result['session']), ('¥14.35', '¥71.75'))
+        self.tail.price_total = usage(3_000_000, 1_500_000, 300_000)
+        self.assertIn('部分', estimate(self.tail, state())['session'])
+
+    def test_unpriced_no_logs_no_fx_and_observed_zero_are_distinct(self):
+        self.assertEqual(estimate(self.tail, state())['turn'], '—')
+        self.request('a', 'unknown', 2, model='unpublished-model')
+        self.assertEqual(estimate(self.tail, state())['turn'], '待定价')
+        self.request('a', 'known', 3)
+        self.assertEqual(estimate(self.tail, state())['turn'], '¥57.40（部分）')
+        card_only, _ = state()
+        card_only.pop('fx')
+        self.assertEqual(estimate(self.tail, (card_only, set()))['turn'], '待汇率')
+        self.record('event_msg', dict(type='task_started', turn_id='b'), 4)
+        self.first = usage(0, 0, 0)
+        self.request('b', 'zero', 5, model='gpt-a')
+        self.assertEqual(estimate(self.tail, state())['turn'], '¥0.00')
+        self.first = usage(1, 0, 0)
+        self.request('b', 'tiny', 6, model='gpt-a')
+        self.assertEqual(estimate(self.tail, state())['turn'], '<¥0.01')
+
+    def test_earlier_turn_without_model_never_inherits_later_model(self):
+        self.tail = SessionTelemetry('unused', 'chat')
+        self.record('event_msg', dict(type='task_started', turn_id='a'), 0)
+        self.request('a', 'unknown', 2)
+        self.context('b', 'gpt-a', 3)
+        self.assertEqual(estimate(self.tail, state())['turn'], '待定价')
+
+
+class PublicRateTests(unittest.TestCase):
+    def test_uses_codex_section_and_rejects_new_unrecognized_units(self):
+        self.assertEqual(parse_prices(card(ROW_B))['models']['gpt-a'], ['8','0.40','40'])
+        with self.assertRaises(ValueError):
+            parse_prices(card().replace('Per 1 million', 'per 1000'))
+        with self.assertRaises(ValueError):
+            parse_prices(card().replace('ChatGPT Work and Codex models', 'Other models'))
+
+    def test_promotional_rate_changes_at_pacific_midnight_and_excludes_included_usage(self):
+        data, _ = state()
+        tokens = (1_000_000, 0, 0)
+        self.assertEqual(price_sample(tokens, 'gpt-a', 'fast', None, data), Decimal(16))
+        self.assertEqual(price_sample(tokens, 'gpt-a', 'ultrafast', 1803887999, data), Decimal(24))
+        self.assertEqual(price_sample(tokens, 'gpt-a', 'ultrafast', 1803888000, data), Decimal(48))
+        self.assertIsNone(price_sample(tokens, 'gpt-a', 'ultrafast', None, data))
+        self.assertIsNone(price_sample(tokens, 'gpt-a', 'future-speed', 1, data))
+
+    def test_async_refresh_model_change_repricing_and_independent_offline_cache(self):
+        with tempfile.TemporaryDirectory() as folder:
+            docs = {RATE_URL: card(), SPEED_URL: SPEEDS, FX_URL: FX}
+            calls = []
+            def fetch(url):
+                calls.append(url)
+                if url not in docs:
+                    raise OSError('offline')
+                return docs[url]
+            catalog = PriceCatalog(folder, fetch)
+            # Execute the worker synchronously to check scheduling without wall clock sleeps.
+            with patch('pricing.threading.Thread') as worker:
+                worker.side_effect = lambda target, args, daemon: type('Worker', (), {'start': lambda self: target(*args)})()
+                catalog.refresh({'gpt-a'}, 'gpt-a', 100000)
+                self.assertEqual(set(calls), set(docs))
+                calls.clear()
+                catalog.refresh({'gpt-a'}, 'gpt-a', 100100)
+                self.assertEqual(calls, [])
+                docs[RATE_URL] = card(ROW_B).replace('$8</td>', '$4</td>')
+                catalog.refresh({'gpt-a','gpt-b'}, 'gpt-b', 100200)
+                self.assertEqual(calls, [RATE_URL, SPEED_URL])
+                self.assertEqual(catalog.state[0]['prices']['data']['models']['gpt-a'][0], '4')
+                calls.clear()
+                del docs[RATE_URL]
+                catalog.refresh({'gpt-a','gpt-b'}, 'gpt-a', 200000)
+                self.assertIn('prices', catalog.state[1])
+                self.assertNotIn('fx', catalog.state[1])
+                self.assertEqual(catalog.state[0]['prices']['checked'], 100200)
+                self.assertEqual(catalog.state[0]['fx']['checked'], 200000)
+                calls.clear()
+                catalog.refresh({'gpt-a'}, 'gpt-a', 200100)
+                self.assertEqual(calls, [])
+                loaded = PriceCatalog(folder)
+                self.assertEqual(loaded.state[0], catalog.state[0])
+                self.assertEqual(loaded.state[0]['fx']['data']['date'], '2026-11-27')

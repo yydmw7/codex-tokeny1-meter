@@ -6,9 +6,9 @@ from transparent import luminance, mix
 
 
 def composer_inks(background):
-    """Text, secondary text, ring track and ring stroke on the host toolbar."""
+    """Primary and secondary text colors on the host toolbar."""
     text = '#fcfcfc' if luminance(background) < .20 else '#0d0d0d'
-    return text, mix(text, background, .495), mix(text, background, .08), mix(text, background, .535)
+    return text, mix(text, background, .495)
 
 
 def free_composer_slot(controls):
@@ -98,10 +98,8 @@ class ComposerStrip:
     def text_positions(self, speed_width, total_width):
         label_gap = 5 if total_width else 0
         text_width = speed_width + label_gap + total_width
-        ring_gap = min(14, max(3, self.logical_width - text_width - 18))
-        ring_left = max(1, self.logical_width - 3 - text_width - ring_gap - 12)
-        speed_x = ring_left + 12 + ring_gap
-        return ring_left, speed_x, speed_x + speed_width + label_gap
+        speed_x = max(1, self.logical_width - 3 - text_width)
+        return speed_x, speed_x + speed_width + label_gap
 
     def panel_scale(self, preferred, width, height):
         left, top, right, bottom = self.bounds

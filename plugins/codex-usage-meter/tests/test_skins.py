@@ -14,15 +14,15 @@ class SkinTests(unittest.TestCase):
     def test_preferences_survive_restart_and_ignore_untrusted_fields(self):
         with tempfile.TemporaryDirectory() as folder:
             p = Path(folder) / 'ui-settings.json'
-            write_preferences(p, 'forest', True, False, view_mode='compact')
+            write_preferences(p, 'forest', True, False, view_mode='compact', hover_opens_panel=True)
             self.assertEqual(
                 read_preferences(p),
-                dict(skin='forest', minimal=True, compact=False, pin=True, position=None, scale=1.0, view_mode='compact'),
+                dict(skin='forest', minimal=True, compact=False, pin=True, position=None, scale=1.0, view_mode='compact', hover_opens_panel=True),
             )
             p.write_text(json.dumps(dict(skin='execute', minimal='false', compact=1, view_mode='bogus', token='ignored')))
             self.assertEqual(
                 read_preferences(p),
-                dict(skin=DEFAULT_SKIN, minimal=False, compact=False, pin=True, position=None, scale=1.0, view_mode='auto'),
+                dict(skin=DEFAULT_SKIN, minimal=False, compact=False, pin=True, position=None, scale=1.0, view_mode='auto', hover_opens_panel=False),
             )
 
     def test_all_modern_and_classic_skins_have_complete_tokens(self):
