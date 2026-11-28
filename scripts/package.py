@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import zipfile
 
 
@@ -26,6 +27,24 @@ def declared_version(source):
             if isinstance(target, ast.Name) and target.id == "VERSION":
                 return ast.literal_eval(statement.value)
     raise ValueError("Missing VERSION in meter.py")
+
+
+def publish_snapshot(snapshot, release):
+    for attempt in range(7):
+        try:
+            snapshot.rename(release)
+            return
+        except FileExistsError:
+            if release.is_dir():
+                return  # Concurrent builds of a commit have identical contents.
+            raise
+        except PermissionError as error:
+            if release.is_dir():
+                return
+            # On Windows a freshly extracted file can briefly block its parent's rename.
+            if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 6:
+                raise
+            time.sleep(.1 * 2**attempt)
 
 
 def package(revision=None):
@@ -60,10 +79,7 @@ def package(revision=None):
         # The running installation can keep reading the previous release during a build.
         release.parent.mkdir(parents=True, exist_ok=True)
         if not release.exists():
-            try:
-                unpacked.rename(release)
-            except FileExistsError:
-                pass  # Another build of the same commit completed first.
+            publish_snapshot(unpacked, release)
         destination = DIST / f"codex-tokeny1-meter-v{version}.zip"
         archive.replace(destination)
         entry["source"]["path"] = "./" + (release / PLUGIN).relative_to(marketplace).as_posix()
