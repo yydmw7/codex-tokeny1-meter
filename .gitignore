@@ -1,0 +1,27 @@
+# Local Codex data and widget state
+.data/
+.codex/
+sessions/
+archived_sessions/
+*.sqlite*
+*.db
+*.jsonl
+*.log
+auth.json
+ui-settings.json
+widget-status.json
+supervisor-state.json
+.env
+.env.*
+
+# Python, build and editor output
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+/build/
+/dist/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

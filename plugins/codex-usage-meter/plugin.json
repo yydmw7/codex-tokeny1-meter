@@ -1,0 +1,28 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "codex-usage-meter",
+  "version": "0.14.0",
+  "description": "像素风独立对话浮窗：结构化 token 计数、端到端吞吐与账户额度。",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Codex 像素用量浮窗",
+        "shortDescription": "像素浮窗显示本轮速度、近两轮均速和用量",
+        "longDescription": "逐对话绑定的像素原生浮条；直接显示结构化用量快照，按正式任务耗时校准端到端吞吐。未取得纯生成速度时显示未知。",
+        "developerName": "Local Tools",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "brandColor": "#DEE0E0",
+        "defaultPrompt": [
+          "为当前对话打开 token 测速浮窗。",
+          "查看当前对话的用量和账户额度。"
+        ]
+      }
+    }
+  }
+}

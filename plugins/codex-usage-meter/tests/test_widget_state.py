@@ -1,0 +1,115 @@
+"""State transitions, without launching or manipulating the desktop."""
+from pathlib import Path
+import os
+import queue
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock,patch
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from widget import Widget
+
+A='00000001-0000-7000-8000-000000000001'
+B='00000002-0000-7000-8000-000000000002'
+class Root:
+    def __init__(self):self.hidden=0;self.scheduled=[]
+    def after(self,*args):self.scheduled.append(args)
+    def withdraw(self):self.hidden+=1
+    def deiconify(self):pass
+
+class WidgetStateTests(unittest.TestCase):
+    def widget(self):
+        w=Widget.__new__(Widget);w.root=Root();w.q=queue.Queue();w.epoch=2;w.tails={};w.tail=None
+        w.follow=True;w.confirmed_thread=B;w.loading=True;w.error=None
+        w.selector=None;w.app_active=True
+        w.drag_end=Mock()
+        w.show_overlay=lambda:setattr(w,'visible',True)
+        w.draw=lambda:None;w.accept_tail=lambda tail:setattr(w,'tail',tail)
+        return w
+    def test_late_previous_chat_load_cannot_replace_new_chat(self):
+        w=self.widget();w.q.put(('loaded',(1,A,'old')));w.q.put(('loaded',(2,B,'new')));w.pump()
+        self.assertEqual(w.tail,'new');self.assertFalse(w.loading);self.assertNotIn(A,w.tails)
+    def test_catalog_results_from_previous_account_cannot_restore_stale_sessions(self):
+        w=self.widget();w.catalog_cache=object();w.sessions=[];w.catalog_busy=True;w.notice=None
+        previous=object()
+        w.q.put(('catalog_event',(previous,'catalog',[dict(id=A,files=[])])))
+        w.q.put(('catalog_event',(previous,'catalog_done',None)))
+        w.pump()
+        self.assertEqual(w.sessions,[]);self.assertTrue(w.catalog_busy)
+    def test_loaded_data_stays_hidden_until_current_route_is_confirmed(self):
+        w=self.widget();w.confirmed_thread=None;w.q.put(('loaded',(2,B,'new')));w.pump()
+        self.assertTrue(w.loading);self.assertEqual(w.tail,'new')
+    def test_late_poll_and_error_do_not_pollute_new_chat(self):
+        w=self.widget();w.q.put(('polled',(1,'old')));w.q.put(('load_error',(1,'old failure')));w.pump()
+        self.assertIsNone(w.tail);self.assertIsNone(w.error)
+    def test_switch_keeps_window_visible_and_waits_for_stable_identity(self):
+        w=self.widget();w.sessions=[dict(id=A,name='甲'),dict(id=B,name='乙')]
+        w.ipc=dict(connected=True,ids=[A]);w.visible=True;w.host=None;w.manual=False;w.selector=None
+        w.load_target=A;w.thread=A;w.proposed=None;w.proposed_at=0;w.proposed_samples=0
+        w.position=lambda frame:None;w.bind=lambda ident:setattr(w,'load_target',ident)
+        frame=dict(is_codex=True,headers=['乙'],title='Codex',pid=123,hwnd=99)
+        data=dict(frames=[frame],foreground_pid=123)
+        w.accept_frames(data);self.assertTrue(w.loading);self.assertEqual(w.load_target,A)
+        w.proposed_at-=.3;w.accept_frames(data)
+        self.assertEqual(w.load_target,B);self.assertEqual(w.root.hidden,0);self.assertTrue(w.visible)
+    def test_same_process_two_native_windows_use_foreground_handle(self):
+        w=self.widget();w.sessions=[];w.ipc=dict(connected=False,ids=[]);w.visible=True
+        w.host=dict(hwnd=98);w.manual=True;w.follow=False;w.position=lambda frame:None
+        frames=[dict(is_codex=True,pid=123,hwnd=h) for h in (98,99)]
+        w.accept_frames(dict(frames=frames,foreground_pid=123,foreground_hwnd=99))
+        self.assertEqual(w.host['hwnd'],99);self.assertFalse(w.manual);self.assertEqual(w.root.hidden,0)
+    def test_hidden_startup_resolves_sole_host_when_widget_has_focus(self):
+        w=self.widget();w.sessions=[];w.ipc=dict(connected=False,ids=[]);w.visible=False
+        w.host=None;w.manual=False;w.follow=False;w.position=lambda frame:None
+        frame=dict(is_codex=True,pid=123,hwnd=99)
+        w.accept_frames(dict(frames=[frame],foreground_pid=os.getpid(),foreground_hwnd=100))
+        self.assertEqual(w.host['hwnd'],99);self.assertTrue(w.visible)
+    def test_account_reset_discards_prior_routing_counts_and_quotas(self):
+        w=self.widget();w.views={('old',):A};w.tails={A:'old'};w.sessions=[dict(id=A)]
+        w.follow=False;panel=Mock();w.selector=panel
+        w.windows=[dict(remaining_percent=99)];w.meter=SimpleNamespace(home=Path('unused'))
+        with patch('widget.threading.Thread') as worker:w.reset_account()
+        self.assertEqual(w.epoch,3);self.assertEqual(w.views,{});self.assertEqual(w.windows,[])
+        self.assertIsNone(w.tail);self.assertIsNone(w.thread);self.assertTrue(w.loading)
+        self.assertEqual(w.ipc['ids'],[]);worker.return_value.start.assert_called_once()
+        self.assertTrue(w.follow);self.assertIsNone(w.selector);panel.destroy.assert_called_once()
+    def test_manual_binding_keeps_loaded_data_across_host_windows(self):
+        w=self.widget();w.follow=False;w.loading=False;w.tail='loaded'
+        w.visible=True;w.host=dict(hwnd=98);w.manual=True;w.position=lambda frame:None
+        frame=dict(is_codex=True,pid=123,hwnd=99)
+        data=dict(frames=[frame],foreground_pid=123,foreground_hwnd=99)
+        for _ in range(3):w.accept_frames(data)
+        self.assertEqual(w.host['hwnd'],99);self.assertFalse(w.loading);self.assertEqual(w.tail,'loaded')
+    def test_manual_binding_retries_transient_read_failures(self):
+        w=self.widget();w.follow=False;w.error='temporary read failure';w.retry_at=10;w.load_target=A
+        w.visible=True;w.host=dict(hwnd=99);w.position=lambda frame:None;w.bind=Mock()
+        frame=dict(is_codex=True,pid=123,hwnd=99)
+        data=dict(frames=[frame],foreground_pid=123,foreground_hwnd=99)
+        with patch('widget.time.monotonic',return_value=9):w.accept_frames(data)
+        w.bind.assert_not_called()
+        with patch('widget.time.monotonic',return_value=10):w.accept_frames(data)
+        w.bind.assert_called_once_with(A,manual=True)
+    def test_selecting_loaded_thread_closes_picker_and_clears_route_loading(self):
+        w=self.widget();w.load_target=A;w.tail='loaded';panel=Mock();w.selector=panel
+        w.bind(A,manual=True)
+        self.assertFalse(w.follow);self.assertFalse(w.loading);self.assertIsNone(w.selector)
+        self.assertEqual(w.tail,'loaded');panel.destroy.assert_called_once()
+    def test_picker_uses_displayed_ids_after_catalog_reorders(self):
+        w=self.widget();w.sessions=[dict(id=A,name='甲'),dict(id=B,name='乙')];w.bind=Mock()
+        with patch('widget.tk.Toplevel') as panel,patch('widget.tk.Label'),patch('widget.ttk.Combobox') as combo,patch('widget.ttk.Button') as button:
+            combo.return_value.current.return_value=0
+            w.choose()
+            panel.return_value.transient.assert_called_once_with(w.root)
+            select=button.call_args.kwargs['command']
+            w.sessions=[dict(id=B,name='乙'),dict(id=A,name='甲')]
+            select()
+            w.bind.assert_called_once_with(A,manual=True)
+    def test_empty_picker_cannot_select_newly_discovered_thread(self):
+        w=self.widget();w.sessions=[];w.bind=Mock()
+        with patch('widget.tk.Toplevel'),patch('widget.tk.Label'),patch('widget.ttk.Combobox') as combo,patch('widget.ttk.Button') as button:
+            combo.return_value.current.return_value=-1
+            w.choose();w.sessions=[dict(id=A,name='甲')]
+            button.call_args.kwargs['command']()
+            w.bind.assert_not_called()
+
+if __name__=='__main__':unittest.main()
