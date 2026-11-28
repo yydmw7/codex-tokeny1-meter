@@ -10,6 +10,7 @@ using System.Collections.Generic;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class MeterWindow {
+ [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -26,6 +27,7 @@ public static class MeterWindow {
  public static string Title(IntPtr h) {var b=new StringBuilder(512);GetWindowText(h,b,512);return b.ToString();}
 }
 '@
+try { [void][MeterWindow]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch [System.Management.Automation.MethodInvocationException] { }
 $textCondition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Text)
 while ($true) {
     $frames = @()

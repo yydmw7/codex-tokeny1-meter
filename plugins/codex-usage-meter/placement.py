@@ -78,14 +78,19 @@ class OverlayPlacement:
         offset=self.current_offset(frame)
         normalized,width,height=_frame(frame,width,height)
         if offset is None:x,y=dock_position(normalized,width,height)
-        else:x,y=normalized['x']+offset[0],normalized['y']+offset[1]
+        else:
+            ratio = frame.get('device_pixel_ratio', 1) if isinstance(frame, dict) else 1
+            x = normalized['x'] + round(offset[0] / ratio)
+            y = normalized['y'] + round(offset[1] / ratio)
         return _clamp(normalized,x,y,width,height)
 
     def move(self, frame, x, y, width, height):
         normalized,width,height=_frame(frame,width,height)
         x=_integer(x,normalized['x']);y=_integer(y,normalized['y'])
         x,y=_clamp(normalized,x,y,width,height)
-        self.offsets[self._key(frame)]=(x-normalized['x'],y-normalized['y'])
+        # Persist native-pixel offsets so Tk, Qt and pre-HUD settings agree.
+        ratio = frame.get('device_pixel_ratio', 1) if isinstance(frame, dict) else 1
+        self.offsets[self._key(frame)]=(round((x-normalized['x'])*ratio),round((y-normalized['y'])*ratio))
         return x,y
 
     def reset(self, frame):

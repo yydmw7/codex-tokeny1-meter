@@ -3,11 +3,13 @@ from pathlib import Path
 import os
 import queue
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from widget import Widget
+from widget_control import WidgetRequests
 
 A='00000001-0000-7000-8000-000000000001'
 B='00000002-0000-7000-8000-000000000002'
@@ -26,6 +28,27 @@ class WidgetStateTests(unittest.TestCase):
         w.show_overlay=lambda:setattr(w,'visible',True)
         w.draw=lambda:None;w.accept_tail=lambda tail:setattr(w,'tail',tail)
         return w
+    def test_mcp_reuses_widget_across_data_directories_and_receives_its_pid(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('widget_control.runtime_dir',return_value=Path(tmp)):
+            home = Path(tmp) / 'home'
+            sender, owner = WidgetRequests(home), WidgetRequests(home)
+            select, start = Mock(), Mock()
+            with patch.object(sender, 'running', return_value=True), patch('widget_control.time.sleep', side_effect=lambda _: owner.receive(select)):
+                self.assertEqual(sender.send(B, start), (os.getpid(), False))
+            start.assert_not_called()
+            select.assert_called_once_with(B)
+            self.assertEqual(list(owner.folder.iterdir()), [])
+
+    def test_explicit_open_resumes_follow_without_showing_an_unconfirmed_chat(self):
+        w = self.widget()
+        w.follow = False
+        w.thread = w.load_target = w.confirmed_thread = A
+        w.bind = Mock()
+        w.open_requested_thread(B)
+        self.assertTrue(w.follow)
+        self.assertTrue(w.loading)
+        self.assertIsNone(w.confirmed_thread)
+        w.bind.assert_called_once_with(B)
     def test_late_previous_chat_load_cannot_replace_new_chat(self):
         w=self.widget();w.q.put(('loaded',(1,A,'old')));w.q.put(('loaded',(2,B,'new')));w.pump()
         self.assertEqual(w.tail,'new');self.assertFalse(w.loading);self.assertNotIn(A,w.tails)
