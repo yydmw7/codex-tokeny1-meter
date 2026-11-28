@@ -34,7 +34,7 @@ from pixel import CARD, FG, LINE, digit_cells, digits
 from placement import OverlayPlacement
 from pricing import PriceCatalog
 from rate_filter import StableRate
-from routing import IPCMonitor, resolve_thread
+from routing import IPCMonitor, chat_document_title, needs_chat_selection, resolve_thread
 from sizing import ScaledCanvas, effective_scale, normalize_scale
 from skins import (
     SKINS,
@@ -554,7 +554,7 @@ class RuntimeEngine:
             elif self.tail and not self.error:
                 self.loading = False
             return
-        view = (frame.get('hwnd'), tuple(frame.get('header_keys', []))) if frame.get('header_keys') else None
+        view = (frame.get('hwnd'), tuple(frame['header_keys']), chat_document_title(frame)) if frame.get('header_keys') else None
         previous_view = self.current_view
         self.current_view = view
         if not hasattr(self, 'views'):
@@ -570,6 +570,7 @@ class RuntimeEngine:
         if (
             not ident
             and not frame.get('headers')
+            and not chat_document_title(frame)
             and self.tail
             and visible_reply(frame.get('text', ''), self.tail.prompt) is not None
             and not self.ipc.get('ids')
@@ -580,7 +581,7 @@ class RuntimeEngine:
             if ident == self.reconnecting_thread:
                 if self.ipc['connected'] and ident in self.ipc['ids']:
                     self.reconnecting_thread = None
-            elif ident or frame.get('headers') or view != previous_view:
+            elif ident or frame.get('headers') or chat_document_title(frame) or view != previous_view:
                 self.reconnecting_thread = None
         if ident:
             if view:
@@ -1006,6 +1007,8 @@ class RuntimeEngine:
         if getattr(self, 'notice', None):
             return self.notice
         if self.loading:
+            if needs_chat_selection(self.route_status):
+                return self.route_status
             since = getattr(self, 'loading_since', None)
             if since is not None and time.monotonic() - since >= 15:
                 return '读取超时 · 右键重读或手动选对话'
@@ -1376,6 +1379,8 @@ class Widget(RuntimeEngine):
         if self.error or self.notice:
             return '读取异常'
         if self.loading:
+            if needs_chat_selection(feedback):
+                return '待选对话'
             return '读取超时' if feedback and '超时' in feedback else '读取中'
         if self.tail and self.tail.read_warning:
             return '记录不全'

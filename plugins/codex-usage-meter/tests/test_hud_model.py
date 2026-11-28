@@ -142,6 +142,9 @@ class HUDModelTests(unittest.TestCase):
         dup = build_hud_snapshot(loading=True, loading_since=28, route_status='同名对话待识别 · 右键可手动固定', now_mono=30)
         self.assertTrue(dup['feedback']['visible'])
         self.assertEqual(dup['feedback']['action'], 'choose')
+        unresolved = build_hud_snapshot(loading=True, loading_since=5, route_status='同名对话待识别 · 右键可手动固定', now_mono=30)
+        self.assertEqual(unresolved['feedback']['message'], '同名对话待识别')
+        self.assertEqual(unresolved['header']['status_label'], '待选对话')
 
     def test_anchored_morph_expands_inward_in_all_quadrants_and_negative_monitors(self):
         # Bottom-right dock: expands upward and leftward, right/bottom edges stay pinned!

@@ -162,9 +162,10 @@ class _TooltipBubble(QWidget):
 class _ChatPickerDialog(QWidget):
     """Modern searchable floating conversation picker styled to match the HUD theme."""
 
-    def __init__(self, sessions, current_thread, follow, theme, on_select, on_follow, on_close):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
+    def __init__(self, parent, sessions, current_thread, follow, theme, on_select, on_follow, on_close):
+        super().__init__(parent, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
         self._theme = theme
         self._sessions = list(sessions)
         self._current = current_thread
@@ -256,14 +257,24 @@ class _ChatPickerDialog(QWidget):
             self._list.addItem(empty)
 
     def _pick_follow(self):
-        self._on_follow()
-        self.close()
+        self._queue_choice(None)
 
     def _pick_item(self, item):
         ident = item.data(Qt.UserRole)
         if ident:
-            self._on_select(ident)
-            self.close()
+            self._queue_choice(ident)
+
+    def _queue_choice(self, ident):
+        # QListView still uses its viewport after emitting itemClicked from mouseReleaseEvent.
+        def finish():
+            if self.isVisible():
+                self.close()
+                if ident is None:
+                    self._on_follow()
+                else:
+                    self._on_select(ident)
+
+        QTimer.singleShot(0, self, finish)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -283,7 +294,7 @@ class _ChatPickerDialog(QWidget):
         self._drag_pos = None
 
     def closeEvent(self, event):
-        self._on_close()
+        self._on_close(self)
         super().closeEvent(event)
 
     def paintEvent(self, event):
@@ -568,12 +579,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def _ui_close_selector(self):
         if self.selector:
-            sel = self.selector
-            self.selector = None
-            try:
-                sel.close()
-            except Exception:
-                pass
+            self.selector.close()
 
     def _ui_schedule(self, ms, callback):
         QTimer.singleShot(ms, callback)
@@ -885,6 +891,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             return
         self._tooltip.hide()
         picker = _ChatPickerDialog(
+            parent=self,
             sessions=self.sessions,
             current_thread=self.thread,
             follow=self.follow,
@@ -907,9 +914,11 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         picker.show()
         picker.activateWindow()
 
-    def _on_picker_closed(self):
-        self.selector = None
-        self._hover_after_input()
+    def _on_picker_closed(self, picker):
+        if self.selector is picker:
+            self.selector = None
+            if not self.closed:
+                self._hover_after_input()
 
     def _sync_pulse_timer(self, active):
         if active:

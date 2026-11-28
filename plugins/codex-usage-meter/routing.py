@@ -11,6 +11,14 @@ UUID=re.compile(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',re.I)
 
 def normalized(value):return re.sub(r'\s+','',value or '').casefold()
 
+def chat_document_title(frame):
+    title = normalized(frame.get('document_title'))
+    return '' if title in ('codex', 'chatgpt') else title
+
+
+def needs_chat_selection(status):
+    return (status or '').startswith(('同名对话待识别', '同名标识冲突'))
+
 class ActiveRoutes:
     def __init__(self):self.connected=False;self.routes={};self.version=0
     def reset(self,connected):
@@ -38,10 +46,15 @@ class ActiveRoutes:
 
 def resolve_thread(frame,sessions,ipc):
     """The active window's unique header outranks IPC, which can retain cached routes."""
-    headers={normalized(v) for v in frame.get('headers',[]) if v}
-    title=normalized(frame.get('title',''))
-    candidates=[s for s in sessions if any(normalized(name) and
-                (normalized(name) in headers or normalized(name)==title) for name in [s.get('name'),*s.get('aliases',[])])]
+    document = chat_document_title(frame)
+    headers = {normalized(v) for v in frame.get('headers', []) if v}
+    titles = {document} if document else headers.copy()
+    window_title = normalized(frame.get('title'))
+    if not document and window_title not in ('', 'codex', 'chatgpt'):
+        titles.add(window_title)
+    candidates = [s for s in sessions if normalized(s.get('name')) in titles]
+    if not candidates:
+        candidates = [s for s in sessions if any(normalized(alias) in titles for alias in s.get('aliases', []))]
     matches={s['id'] for s in candidates}
     ids=set(ipc.get('ids',[])) if ipc.get('connected') else set()
     if len(matches)>1:
@@ -58,7 +71,7 @@ def resolve_thread(frame,sessions,ipc):
     if len(matches)==1:
         ident=next(iter(matches))
         return ident,'当前窗口标题已校验'
-    if headers:return None,'等待当前对话的本地记录'
+    if document or headers:return None,'等待当前对话的本地记录'
     if len(ids)==1:return next(iter(ids)),'本地 IPC 对话已同步'
     return None,'正在识别当前对话'
 

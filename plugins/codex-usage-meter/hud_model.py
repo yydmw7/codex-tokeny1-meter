@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from routing import needs_chat_selection
 
 
 VIEW_MODES = {
@@ -211,20 +212,19 @@ def classify_feedback(error, notice, loading, loading_since, route_status, tail,
     if notice:
         return dict(visible=True, level='warning', message=str(notice), action='retry', action_label='重读')
     if loading:
+        if needs_chat_selection(route_status):
+            return dict(
+                visible=True,
+                level='warning',
+                message=route_status.replace(' · 右键可手动固定', ''),
+                action='choose',
+                action_label='选对话',
+            )
         if loading_since is not None and now - loading_since >= 15:
             return dict(
                 visible=True,
                 level='timeout',
                 message='读取超时，可重读或手动选对话',
-                action='choose',
-                action_label='选对话',
-            )
-        route_text = str(route_status or '')
-        if '同名' in route_text or '冲突' in route_text:
-            return dict(
-                visible=True,
-                level='warning',
-                message=route_text.replace(' · 右键可手动固定', ''),
                 action='choose',
                 action_label='选对话',
             )
@@ -247,6 +247,8 @@ def classify_status(error, notice, loading, feedback, tail, rate, performance_ki
     if error or notice:
         return 'error', '读取异常', 'danger'
     if loading:
+        if feedback.get('level') == 'warning' and feedback.get('action') == 'choose':
+            return 'loading', '待选对话', 'warn'
         if feedback.get('level') == 'timeout':
             return 'timeout', '读取超时', 'warn'
         return 'loading', '读取中', 'info'

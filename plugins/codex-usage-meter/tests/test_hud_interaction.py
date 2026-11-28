@@ -13,7 +13,9 @@ from skins import read_preferences
 if importlib.util.find_spec('PySide6'):
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
     from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
+    from shiboken6 import isValid
     from hud_qt import QtHUDWindow
 
 
@@ -194,6 +196,37 @@ class HUDInteractionTests(unittest.TestCase):
         self.mouse(QEvent.MouseButtonRelease, pos)
         self.finish_animation()
         self.assertEqual(w._display_state, 'pill')
+
+    def test_selecting_a_chat_finishes_after_mouse_release_then_disposes_the_picker(self):
+        w = self.w
+        w.sessions = [dict(id='chat-a', name='对话甲'), dict(id='chat-b', name='对话乙')]
+        with patch.object(w, 'bind') as bind:
+            w.choose()
+            picker = w.selector
+            self.assertIs(picker.parentWidget(), w)
+            picker._search.setText('对话乙')
+            point = picker._list.visualItemRect(picker._list.item(0)).center()
+            during_click = []
+            picker._list.itemClicked.connect(lambda _: during_click.append((w.selector is picker, bind.called)))
+            QTest.mouseClick(picker._list.viewport(), Qt.LeftButton, Qt.NoModifier, point)
+            self.app.processEvents()
+            self.assertEqual(during_click, [(True, False)])
+            bind.assert_called_once_with('chat-b', manual=True)
+            self.assertIsNone(w.selector)
+            self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.assertFalse(isValid(picker))
+            w.choose()
+            # Cancelling a queued choice must not bind a chat after closing the window.
+            w.selector._pick_item(w.selector._list.item(0))
+            w._ui_close_selector()
+            self.app.processEvents()
+            bind.assert_called_once()
+        with patch.object(w, 'enable_follow') as follow:
+            w.choose()
+            QTest.mouseClick(w.selector._follow_btn, Qt.LeftButton)
+            self.app.processEvents()
+            follow.assert_called_once()
+            self.assertIsNone(w.selector)
 
     def test_settings_menu_enables_and_persists_hover(self):
         w = self.w

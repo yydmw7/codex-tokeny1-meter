@@ -29,6 +29,10 @@ public static class MeterWindow {
 '@
 try { [void][MeterWindow]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch [System.Management.Automation.MethodInvocationException] { }
 $textCondition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Text)
+$documentCondition = [System.Windows.Automation.AndCondition]::new(
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Document),
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'RootWebArea')
+)
 
 # Read the composer's accessibility controls without focusing the editor. Cache
 # the small group's properties in one UIA request per window sample.
@@ -90,6 +94,16 @@ while ($true) {
                 if ([MeterWindow]::IsIconic($handle)) { $minimized++; continue }
                 $root = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
                 $rect = $root.Current.BoundingRectangle
+                $documentTitle = ''
+                try {
+                    $document = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$documentCondition)
+                    if ($null -ne $document) {
+                        $doc = $document.Current
+                        if (-not $doc.IsOffscreen -and $doc.BoundingRectangle.Width -ge $rect.Width*0.8 -and $doc.BoundingRectangle.Height -ge $rect.Height*0.75) {
+                            $documentTitle = $doc.Name
+                        }
+                    }
+                } catch { $documentTitle = '' }
                 $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$textCondition)
                 $names = [System.Collections.Generic.List[string]]::new()
                 $headers = [System.Collections.Generic.List[string]]::new()
@@ -109,7 +123,7 @@ while ($true) {
                 if ($text.Length -gt 200000) { $text=$text.Substring($text.Length-200000) }
                 $work = [System.Windows.Forms.Screen]::FromHandle($handle).WorkingArea
                 try { $composer = @(Get-ComposerControls $root) } catch { $composer = @() }
-                $frames += @{ hwnd=$handle.ToInt64(); pid=[MeterWindow]::ProcessId($handle); title=[MeterWindow]::Title($handle); text=$text; headers=@($headers); header_keys=@($headerKeys);
+                $frames += @{ hwnd=$handle.ToInt64(); pid=[MeterWindow]::ProcessId($handle); title=[MeterWindow]::Title($handle); document_title=$documentTitle; text=$text; headers=@($headers); header_keys=@($headerKeys);
                     composer_controls=$composer;
                     is_codex=$true; work=@($work.Left,$work.Top,$work.Right,$work.Bottom);
                     x=[int]$rect.X; y=[int]$rect.Y; width=[int]$rect.Width; height=[int]$rect.Height }
