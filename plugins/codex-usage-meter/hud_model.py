@@ -465,12 +465,68 @@ def build_hud_snapshot(
 
 
 @dataclass(frozen=True)
+class CostDetail:
+    widths: tuple
+    rows: tuple
+    notes: tuple
+    height: int
+
+
+def cost_buttons(cost, scope):
+    return [(key, f"{'▾' if scope == key else '▸'} {name}  {cost[key]}")
+            for key, name in (('turn', '本轮'), ('session', '本对话'))]
+
+
+def cost_detail_layout(cost, scope, width, measure):
+    """Both HUDs measure and paint these same rows using their own native fonts."""
+    widths = (width // 4, width * 3 // 8, width - width // 4 - width * 3 // 8)
+    if not scope:
+        return CostDetail(widths, (), (), 0)
+    detail = cost.get('breakdown', {}).get(scope) or {}
+    entries = detail.get('categories') or []
+    cells, notes = [], []
+    if not entries or all(entry['tokens'] is None for entry in entries):
+        notes.append('等待用量记录')
+    else:
+        cells.append(('计费项', 'Token 数', '人民币'))
+        for label, entry in zip(('普通输入', '缓存命中', '输出'), entries):
+            cells.append((label, f"{entry['tokens']:,}", entry['amount']))
+        for speed in detail['speeds']:
+            tier = {'fast': '快速档', 'ultrafast': '超快速档'}.get(speed['tier'], speed['tier'])
+            mult = f"×{speed['multiplier']}" if speed['multiplier'] else '倍率待定'
+            surcharge = speed['surcharge']
+            caption = '加价' if surcharge.startswith('待') else '已含加价 '
+            notes.append(f"{tier} {mult} · {speed['records']} 笔 · {caption}{surcharge}")
+        for effort in detail['efforts']:
+            name = {'xhigh': 'Extra High', 'extra_high': 'Extra High'}.get(effort['effort'], effort['effort'].title()) or '未记录'
+            output, reasoning = effort['output_tokens'], effort['reasoning_tokens']
+            notes.append(f"思考档位 {name} · 输出 {output:,} token")
+            if reasoning is None:
+                text = '推理用量未记录'
+            elif effort['measured'] != effort['records']:
+                text = f"其中已记录推理 {reasoning:,} · {effort['reasoning_cost']}"
+            else:
+                share = f"（{reasoning/output:.1%}）" if output else ''
+                text = f"其中推理 {reasoning:,}{share} · {effort['reasoning_cost']}"
+            notes.append(text)
+            if effort['timed_turns']:
+                notes.append(f"同档完成 {effort['timed_turns']} 轮 · {format_duration_ms(effort['duration_ms'])}"
+                             f" · {effort['tokens_per_second']:.1f} tok/s（含工具等待）")
+        if any('¥' in entry['amount'] for entry in entries):
+            notes.append('分项四舍五入到分，合计按原始精度计算。')
+    rows = tuple((row, max(16, *(measure(text, w-4) + 2 for text, w in zip(row, widths)))) for row in cells)
+    measured = tuple((text, max(15, measure(text, width-4) + 3)) for text in notes)
+    return CostDetail(widths, rows, measured, 8 + sum(h for _, h in rows) + sum(h for _, h in measured))
+
+
+@dataclass(frozen=True)
 class DetailLayout:
     title_top: int
     header_bottom: int
     session_divider: int
     quota_heading: int
     cost_heading: int
+    detail_top: int
     basis_top: int
     note_top: int
     feedback_top: int
@@ -478,20 +534,21 @@ class DetailLayout:
 
 
 def detail_layout(quota_count, has_feedback, has_sparkline, *, model_height=14, title_height=18,
-                  amount_height=18, note_height=14):
+                  amount_height=18, note_height=14, breakdown_height=0):
     title_top = 12 + max(22, model_height + 6) + 4
     header_bottom = title_top + title_height + 8
     # Heading, speed, metric tiles, optional history, and spacing to the divider.
     session_divider = header_bottom + 10 + 23 + 43 + 46 + (28 if has_sparkline else 0) + 11
     quota_heading = session_divider + 10 + 20 + 50 + 20 + 10
     cost_heading = quota_heading + 22 + (36 * quota_count if quota_count else 22)
-    basis_top = cost_heading + 19 + amount_height + 2
+    detail_top = cost_heading + 19 + amount_height + 2
+    basis_top = detail_top + breakdown_height
     note_top = basis_top + 14
     content_bottom = note_top + note_height
     feedback_top = content_bottom + 6
     height = (feedback_top + 28 if has_feedback else content_bottom) + 14
     return DetailLayout(title_top, header_bottom, session_divider, quota_heading, cost_heading,
-                        basis_top, note_top, feedback_top, height)
+                        detail_top, basis_top, note_top, feedback_top, height)
 
 
 def hud_dimensions(display_state, quota_count, has_feedback, has_sparkline=False):

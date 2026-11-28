@@ -183,6 +183,93 @@ class EstimationTests(unittest.TestCase):
         self.context('b', 'gpt-a', 3)
         self.assertEqual(estimate(self.tail, state())['turn'], '待定价')
 
+    def test_drilldown_scopes_reasoning_and_speed_premium_share_the_priced_requests(self):
+        self.request('a', 'standard', 2, service_tier='standard')
+        self.record('event_msg', dict(type='task_started', turn_id='b'), 3)
+        self.record('turn_context', dict(turn_id='b', model='gpt-a', effort='high', service_tier='priority'), 4)
+        for _ in range(2):
+            self.request('b', 'fast', 5)
+        cost = estimate(self.tail, state())
+        self.assertEqual((cost['turn'], cost['session']), ('¥114.80', '¥172.20'))
+        turn, session = cost['breakdown']['turn'], cost['breakdown']['session']
+        self.assertEqual([(v['tokens'], v['amount']) for v in turn['categories']],
+                         [(500_000,'¥56.00'), (500_000,'¥2.80'), (100_000,'¥56.00')])
+        self.assertEqual([(v['tokens'], v['amount']) for v in session['categories']],
+                         [(1_000_000,'¥84.00'), (1_000_000,'¥4.20'), (200_000,'¥84.00')])
+        self.assertEqual(session['speeds'], [dict(tier='fast', multiplier='2', records=1, surcharge='¥57.40')])
+        self.assertEqual(turn['speeds'], session['speeds'])
+        self.assertEqual([(g['effort'], g['reasoning_tokens'], g['reasoning_cost']) for g in session['efforts']],
+                         [('high', 50_000, '¥28.00'), ('max', 50_000, '¥14.00')])
+
+    def test_effort_only_change_preserves_speed_and_mixed_turn_does_not_attribute_duration(self):
+        self.record('event_msg', dict(type='thread_settings_applied', thread_settings=dict(model='gpt-a',service_tier='priority')), 2)
+        self.request('a', 'max', 3)
+        self.record('event_msg', dict(type='thread_settings_applied', thread_settings=dict(reasoning_effort='high')), 4)
+        self.request('a', 'high', 5)
+        self.request('a', 'low', 6, reasoning={'effort':'low'})
+        self.record('event_msg', dict(type='task_complete', turn_id='a', duration_ms=7000), 7)
+        cost = estimate(self.tail, state())
+        self.assertEqual(cost['session'], '¥344.40')
+        detail = cost['breakdown']['session']
+        self.assertEqual(detail['speeds'][0]['records'], 3)
+        self.assertEqual({g['effort'] for g in detail['efforts']}, {'max','high','low'})
+        self.assertTrue(all(g['timed_turns'] == 0 and g['tokens_per_second'] is None for g in detail['efforts']))
+        self.record('event_msg', dict(type='task_started', turn_id='b'), 8)
+        self.request('b', 'high-b', 9)
+        self.record('event_msg', dict(type='task_complete', turn_id='b', duration_ms=2000), 10)
+        self.record('event_msg', dict(type='task_started', turn_id='c'), 11)
+        self.request('c', 'high-c', 12)
+        self.record('event_msg', dict(type='task_complete', turn_id='c', duration_ms=8000), 19)
+        high = next(g for g in estimate(self.tail, state())['breakdown']['session']['efforts'] if g['effort']=='high')
+        self.assertEqual((high['timed_turns'], high['duration_ms'], high['tokens_per_second']), (2, 10_000, 20_000))
+
+    def test_reasoning_missing_zero_and_enrichment_are_distinct(self):
+        self.first.pop('reasoning_output_tokens')
+        self.request('a', 'unknown', 2)
+        def group():
+            return estimate(self.tail, state())['breakdown']['turn']['efforts'][0]
+        self.assertIsNone(group()['reasoning_tokens'])
+        self.first['reasoning_output_tokens'] = 0
+        self.request('a', 'zero', 3)
+        self.assertEqual((group()['reasoning_tokens'], group()['measured']), (0, 1))
+        self.first['reasoning_output_tokens'] = 100
+        self.request('a', 'unknown', 2)
+        self.assertEqual((group()['reasoning_tokens'], group()['measured'], group()['records']), (100, 2, 2))
+        self.assertEqual(self.tail.rejected_records, 0)
+        self.assertEqual(estimate(self.tail, state())['turn'], '¥114.80')
+
+    def test_breakdown_keeps_tokens_with_missing_prices_fx_and_mixed_ultrafast_multipliers(self):
+        def request(year, rid):
+            self.tail.consume(dict(type='token_usage_record', timestamp=f'{year}-05-01T00:00:00Z',
+                                   payload=dict(turn_id='a', response_id=rid, model='gpt-a', speed='ultrafast', usage=self.first)))
+        request(2026, 'promo')
+        request(2027, 'regular')
+        self.request('a', 'unknown-model', 3, model='unpriced', service_tier='future-speed')
+        cost = estimate(self.tail, state())
+        detail = cost['breakdown']['session']
+        discounts = [(g['multiplier'],g['surcharge']) for g in detail['speeds'] if g['tier']=='ultrafast']
+        self.assertEqual(discounts, [('3','¥114.80'), ('6','¥287.00')])
+        self.assertEqual(detail['categories'][0], dict(tokens=1_500_000, amount='¥252.00（部分）'))
+        self.assertTrue(cost['unpriced'])
+        nofx, _ = state()
+        del nofx['fx']
+        detail = estimate(self.tail, (nofx,set()))['breakdown']['session']
+        self.assertEqual(detail['categories'][0]['amount'], '待汇率')
+        self.assertEqual([g['surcharge'] for g in detail['speeds'] if g['tier']=='ultrafast'], ['待汇率','待汇率'])
+
+    def test_legacy_cumulative_reasoning_uses_only_observed_deltas(self):
+        first = usage(100, 50, 10)
+        del first['reasoning_output_tokens']
+        total = usage(200, 100, 20)
+        # The last request accounted for 2 of the 10 reasoning tokens in the newer cumulative snapshot.
+        last = dict(usage(100, 50, 10), reasoning_output_tokens=2)
+        for at, cumulative, sample in [(2, first, first), (3, total, last)]:
+            self.record('event_msg', dict(type='token_count', info=dict(total_token_usage=cumulative, last_token_usage=sample)), at)
+        detail = estimate(self.tail, state())['breakdown']['session']
+        self.assertEqual(detail['categories'][2]['tokens'], 20)
+        group = detail['efforts'][0]
+        self.assertEqual((group['reasoning_tokens'], group['measured'], group['records']), (2, 1, 2))
+
 
 class PublicRateTests(unittest.TestCase):
     def test_uses_codex_section_and_rejects_new_unrecognized_units(self):

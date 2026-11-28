@@ -84,6 +84,42 @@ class HUDInteractionTests(unittest.TestCase):
             w.draw()
             self.assertEqual(w.geometry(), geometry)
 
+    def test_amount_click_toggles_and_switches_scopes_and_survives_a_live_refresh(self):
+        w = self.w
+        w.set_hover_opens_panel(False)
+        snap = w.hud_snapshot()
+        def detail(count):
+            return dict(categories=[dict(tokens=count, amount='¥2.00') for _ in range(3)], speeds=[], efforts=[])
+        snap['cost'] = dict(turn='¥6.00', session='¥12.00', note='', fx_date='2026-11-27',
+                            breakdown=dict(turn=detail(100), session=detail(200)))
+        def click(action):
+            point = self.hit(action)
+            self.mouse(QEvent.MouseButtonPress, point)
+            self.mouse(QEvent.MouseButtonRelease, point)
+            w.repaint()
+        with patch.object(w, 'hud_snapshot', return_value=snap):
+            w._trigger_action('expand-pill')
+            self.finish_animation()
+            collapsed = w.logical_height
+            click('cost-turn')
+            self.assertEqual(w.cost_scope, 'turn')
+            self.assertGreater(w.logical_height, collapsed)
+            click('cost-session')
+            self.assertEqual(w.cost_scope, 'session')
+            snap['cost']['breakdown']['session']['categories'][1]['tokens'] = 123456789
+            w.draw()
+            w.repaint()
+            table = w._cost_detail(snap['cost'], w.logical_width)
+            self.assertEqual(table.rows[2][0], ('缓存命中', '123,456,789', '¥2.00'))
+            layout = w._detail_layout(snap, w.logical_width)
+            self.assertEqual(layout.basis_top - layout.detail_top, table.height)
+            self.assertLess(layout.basis_top, w.logical_height)
+            point = self.hit('cost-session')
+            self.mouse(QEvent.MouseButtonDblClick, point)
+            self.mouse(QEvent.MouseButtonRelease, point)
+            self.assertIsNone(w.cost_scope)
+            self.assertEqual(w.logical_height, collapsed)
+
     def test_hover_polling_and_dynamic_content_always_return_to_same_pill(self):
         w = self.w
         for offset in ([2029, 879], [1240, 650], [20, 25], None):

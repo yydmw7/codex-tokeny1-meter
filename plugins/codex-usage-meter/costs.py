@@ -1,5 +1,7 @@
 """Estimate the value of recorded Codex tokens at the current public USD rate card."""
 from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from operator import itemgetter
 
@@ -17,7 +19,10 @@ def price_identity(payload):
     model = model_key(payload.get('model') or payload.get('model_id') or settings.get('model'))
     tier = payload.get('service_tier') or payload.get('speed') or settings.get('service_tier')
     tier = tier.strip().lower() if isinstance(tier, str) else ''
-    return model, {'priority': 'fast', 'default': 'standard'}.get(tier, tier)
+    reasoning = payload.get('reasoning')
+    effort = (payload.get('effort') or payload.get('reasoning_effort') or payload.get('model_reasoning_effort')
+              or (reasoning.get('effort') if isinstance(reasoning, dict) else None) or settings.get('reasoning_effort'))
+    return model, {'priority': 'fast', 'default': 'standard'}.get(tier, tier), effort.strip().lower() if isinstance(effort, str) else ''
 
 
 def count_tokens(values):
@@ -35,32 +40,70 @@ def _context_at(history, at):
     return history[index - 1] if index else None
 
 
-def _sample_identity(model, tier, at, turn_contexts, thread_settings):
-    turn = _context_at(turn_contexts, at)
-    setting = _context_at(thread_settings, at)
-    # Requests override settings. Effective thread settings can arrive before a turn starts.
-    contexts = sorted((ctx for ctx in (turn, setting) if ctx), key=itemgetter(0), reverse=True)
-    model = model or next((m for _, m, _ in contexts if m), '')
-    tier = tier or next((t for _, m, t in contexts if t and (not m or m == model)), '')
-    return model, tier
+def _effective_history(events):
+    # A change to reasoning effort alone preserves the earlier speed and its timestamp.
+    empty = (0, '')
+    model = speed = effort = empty
+    history = []
+    for at, new_model, new_speed, new_effort in events:
+        if new_model:
+            if model[1] and model[1] != new_model:
+                speed = effort = empty
+            model = (at, new_model)
+        if new_speed:
+            speed = (at, new_speed)
+        if new_effort:
+            effort = (at, new_effort)
+        history.append((at, model, speed, effort))
+    return history
+
+
+def _sample_identity(model, tier, effort, at, turn_contexts, thread_settings):
+    contexts = [ctx for history in (turn_contexts, thread_settings) if (ctx := _context_at(history, at))]
+    def latest(column, candidates):
+        return max((ctx[column] for ctx in candidates if ctx[column][1]), key=itemgetter(0), default=(0, ''))[1]
+    model = model or latest(1, contexts)
+    matching = [ctx for ctx in contexts if not ctx[1][1] or ctx[1][1] == model]
+    return model, tier or latest(2, matching), effort or latest(3, matching)
+
+
+def _speed_multiplier(model, tier, at, catalog):
+    if not tier or tier == 'standard':
+        return Decimal(1)
+    rule = catalog.get('speeds', {}).get('data', {}).get(model, {}).get(tier)
+    if not rule and tier == 'fast':
+        fast = catalog.get('prices', {}).get('data', {}).get('fast', {}).get(model)
+        rule = [fast] if fast else None
+    if not rule or (len(rule) > 1 and at is None):
+        return None
+    return Decimal(rule[-1] if len(rule) > 1 and at >= rule[1] else rule[0])
+
+
+@dataclass
+class _Quote:
+    units: tuple
+    multiplier: Decimal | None
+    amounts: tuple | None = None
+    premium: Decimal | None = None
+    output_rate: Decimal | None = None
+
+
+def _quote(tokens, model, tier, at, catalog):
+    inp, cached, output = tokens
+    multiplier = _speed_multiplier(model, tier, at, catalog)
+    quote = _Quote((inp-cached, cached, output), multiplier)
+    rates = catalog.get('prices', {}).get('data', {}).get('models', {}).get(model)
+    if rates and multiplier is not None:
+        standard = tuple(n * Decimal(rate) / MILLION for n, rate in zip(quote.units, rates))
+        quote.amounts = tuple(value * multiplier for value in standard)
+        quote.premium = sum(standard) * (multiplier - 1)
+        quote.output_rate = Decimal(rates[2]) * multiplier / MILLION
+    return quote
 
 
 def price_sample(tokens, model, tier, at, catalog):
-    prices = catalog.get('prices', {}).get('data', {})
-    row = prices.get('models', {}).get(model)
-    if not row:
-        return None
-    multiplier = '1'
-    if tier and tier != 'standard':
-        rule = catalog.get('speeds', {}).get('data', {}).get(model, {}).get(tier)
-        if not rule and tier == 'fast' and model in prices['fast']:
-            rule = [prices['fast'][model]]
-        if not rule or (len(rule) > 1 and at is None):
-            return None
-        multiplier = rule[-1] if len(rule) > 1 and at >= rule[1] else rule[0]
-    inp, cached, output = tokens
-    input_price, cache_price, output_price = map(Decimal, row)
-    return ((inp-cached)*input_price + cached*cache_price + output*output_price) * Decimal(multiplier) / MILLION
+    amounts = _quote(tokens, model, tier, at, catalog).amounts
+    return sum(amounts) if amounts is not None else None
 
 
 def _amount(usd, priced, missing, incomplete, fx, recorded):
@@ -76,37 +119,108 @@ def _amount(usd, priced, missing, incomplete, fx, recorded):
     return amount + ('（部分）' if incomplete or missing else '')
 
 
+@dataclass
+class _SpeedGroup:
+    records: int = 0
+    priced: int = 0
+    premium: Decimal = Decimal(0)
+
+
+@dataclass
+class _EffortGroup:
+    records: int = 0
+    measured: int = 0
+    priced: int = 0
+    output: int = 0
+    reasoning: int = 0
+    reasoning_usd: Decimal = Decimal(0)
+    timed_turns: int = 0
+    duration_ms: int = 0
+    timed_output: int = 0
+
+
+@dataclass
+class _Scope:
+    units: list = field(default_factory=lambda: [0, 0, 0])
+    amounts: list = field(default_factory=lambda: [Decimal(0)] * 3)
+    speeds: dict = field(default_factory=lambda: defaultdict(_SpeedGroup))
+    efforts: dict = field(default_factory=lambda: defaultdict(_EffortGroup))
+    priced: int = 0
+    missing: int = 0
+    partial: bool = False
+
+    def add(self, quote, tier, effort, reasoning):
+        priced = quote.amounts is not None
+        self.priced += int(priced)
+        self.missing += int(not priced)
+        for i, count in enumerate(quote.units):
+            self.units[i] += count
+            if priced:
+                self.amounts[i] += quote.amounts[i]
+        if tier and tier != 'standard':
+            speed = self.speeds[tier, quote.multiplier]
+            speed.records += 1
+            if priced:
+                speed.priced += 1
+                speed.premium += quote.premium
+        group = self.efforts[effort]
+        group.records += 1
+        group.output += quote.units[2]
+        if reasoning is not None:
+            group.measured += 1
+            group.reasoning += reasoning
+            if priced:
+                group.priced += 1
+                group.reasoning_usd += reasoning * quote.output_rate
+
+    def display(self, fx):
+        records = self.priced + self.missing
+        def amount(usd):
+            return _amount(usd, self.priced, self.missing, self.partial, fx, records or self.partial)
+        total = amount(sum(self.amounts))
+        categories = [dict(tokens=n if records else None, amount=amount(value))
+                      for n, value in zip(self.units, self.amounts)]
+        speeds = [dict(tier=tier, multiplier=str(mult) if mult is not None else None, records=g.records,
+                       surcharge=_amount(g.premium, g.priced, g.records-g.priced, False, fx, True))
+                  for (tier, mult), g in sorted(self.speeds.items(), key=lambda entry: (entry[0][0], entry[0][1] or 0))]
+        efforts = [dict(effort=name, records=g.records, output_tokens=g.output,
+                        reasoning_tokens=g.reasoning if g.measured else None, measured=g.measured,
+                        reasoning_cost=_amount(g.reasoning_usd, g.priced, g.measured-g.priced,
+                                               g.measured < g.records, fx, g.measured),
+                        timed_turns=g.timed_turns, duration_ms=g.duration_ms or None,
+                        tokens_per_second=g.timed_output*1000/g.duration_ms if g.duration_ms else None)
+                   for name, g in sorted(self.efforts.items())]
+        return total, dict(categories=categories, speeds=speeds, efforts=efforts)
+
+
 def estimate(tail, state):
     catalog, failed = state
     fx = catalog.get('fx', {}).get('data')
-    turn_text = '—'
-    total_usd = Decimal(0)
-    priced = missing = 0
-    assumed = incomplete = False
+    turn, session = _Scope(), _Scope()
+    assumed = False
     accounted = [0, 0, 0]
     models = set()
+    settings = _effective_history(tail.price_settings) if tail else []
     for ident, row in (tail.turns.items() if tail else ()):
-        turn_usd = Decimal(0)
-        known = unknown = 0
         observed = [0, 0, 0]
         canonical = row['requests']
         if canonical:
             samples = ((tail.requests[(ident, rid)], *row['price_requests'][rid]) for rid in canonical)
         else:
             samples = iter(row['price_fallback'])
-        contexts = row['price_contexts']
-        for values, at, model, tier in samples:
-            model, tier = _sample_identity(model, tier, at, contexts, tail.price_settings)
+        contexts = _effective_history(row['price_contexts'])
+        scopes = (turn, session) if ident == tail.turn else (session,)
+        turn_efforts = set()
+        for values, at, model, tier, effort, has_reasoning in samples:
+            model, tier, effort = _sample_identity(model, tier, effort, at, contexts, settings)
+            turn_efforts.add(effort)
             if model:
                 models.add(model)
             assumed |= not bool(tier)
             tokens = count_tokens(values)
-            value = price_sample(tokens, model, tier, at, catalog)
-            if value is None:
-                unknown += 1
-            else:
-                known += 1
-                turn_usd += value
+            quote = _quote(tokens, model, tier, at, catalog)
+            for scope in scopes:
+                scope.add(quote, tier, effort, values['reasoning_output_tokens'] if has_reasoning else None)
             for i, count in enumerate(tokens):
                 observed[i] += count
                 accounted[i] += count
@@ -115,29 +229,37 @@ def estimate(tail, state):
             partial |= tuple(observed) != count_tokens(row['reported_usage'])
         if canonical and row['fallback_observed'] and not covers_tokens(observed, count_tokens(row['fallback'])):
             partial = True
-        if ident == tail.turn:
-            turn_text = _amount(turn_usd, known, unknown, partial, fx, known or unknown or partial)
-        priced += known
-        missing += unknown
-        incomplete |= partial
-        total_usd += turn_usd
+        for scope in scopes:
+            scope.partial |= partial
+        # Only full, single-effort turns have an attributable wall-clock duration.
+        if row['complete'] and not partial and len(turn_efforts) == 1 and '' not in turn_efforts:
+            perf = tail.completed_performance(ident)
+            if perf['kind'] == 'completed_turn' and perf['output_tokens'] == observed[2]:
+                effort_name = next(iter(turn_efforts))
+                for scope in scopes:
+                    group = scope.efforts[effort_name]
+                    group.timed_turns += 1
+                    group.duration_ms += perf['duration_ms']
+                    group.timed_output += perf['output_tokens']
     if tail and tail.totals is not None:
-        incomplete |= tuple(accounted) != count_tokens(tail.totals)
+        session.partial |= tuple(accounted) != count_tokens(tail.totals)
     if tail and tail.request_checkpoint:
-        incomplete |= not covers_tokens(accounted, count_tokens(tail.request_checkpoint.total))
-    session_text = _amount(total_usd, priced, missing, incomplete, fx, priced or missing or incomplete)
+        session.partial |= not covers_tokens(accounted, count_tokens(tail.request_checkpoint.total))
+    turn_text, turn_detail = turn.display(fx)
+    session_text, session_detail = session.display(fx)
     detail = []
     if failed:
         if any(k in catalog for k in failed):
             detail.append('更新失败，沿用缓存')
         else:
             detail.append('等待官方数据')
-    if missing:
-        detail.append(f'{missing} 条待定价')
-    if incomplete:
+    if session.missing:
+        detail.append(f'{session.missing} 条待定价')
+    if session.partial:
         detail.append('用量记录不完整')
     if assumed:
         detail.append('未记速度按标准档')
     return dict(turn=turn_text, session=session_text, fx_date=fx['date'] if fx else None,
-                note=' · '.join(detail), models=sorted(models), unpriced=missing,
-                incomplete=bool(incomplete), assumed_standard=bool(assumed))
+                note=' · '.join(detail), models=sorted(models), unpriced=session.missing,
+                incomplete=bool(session.partial), assumed_standard=bool(assumed),
+                breakdown=dict(turn=turn_detail, session=session_detail))

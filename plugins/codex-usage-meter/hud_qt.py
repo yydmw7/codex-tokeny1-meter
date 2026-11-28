@@ -42,7 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from composer import composer_inks
-from hud_model import DETAIL_WIDTH, VIEW_MODES, cycle_view_mode, detail_layout, hud_dimensions
+from hud_model import DETAIL_WIDTH, VIEW_MODES, cost_buttons, cost_detail_layout, cycle_view_mode, detail_layout, hud_dimensions
 from native_window import apply_acrylic, configure_hwnd, show_hwnd_noactivate
 from pixel import GLYPHS, digit_cells
 from placement import OverlayPlacement
@@ -638,7 +638,13 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             return DETAIL_WIDTH, self._detail_layout(snap, DETAIL_WIDTH).height
         return hud_dimensions(state, len(snap['quotas']), snap['feedback']['visible'])
 
-    def _detail_layout(self, snap, width):
+    def _cost_detail(self, cost, width):
+        metrics = QFontMetricsF(self._font(10.5))
+        def measure(text, space):
+            return math.ceil(metrics.boundingRect(QRectF(0, 0, space, 100000), WRAPPED_TEXT, text).height())
+        return cost_detail_layout(cost, self.cost_scope, width-32, measure)
+
+    def _detail_layout(self, snap, width, breakdown=None):
         def text_height(font, text, space, minimum):
             bounds = QFontMetricsF(font).boundingRect(QRectF(0, 0, max(1, space), 100000), WRAPPED_TEXT, text)
             return max(minimum, math.ceil(bounds.height()))
@@ -646,13 +652,16 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         header, cost = snap['header'], snap['cost']
         title = ('' if header['follow'] else '固定 · ') + header['full_title']
         col_width = (width - 32) / 2 - 3
-        amounts = ('本轮  ' + cost['turn'], '本对话  ' + cost['session'])
+        amounts = cost_buttons(cost, self.cost_scope)
+        if breakdown is None:
+            breakdown = self._cost_detail(cost, width)
         return detail_layout(
             len(snap['quotas']), snap['feedback']['visible'], len(snap['turn']['sparkline']) >= 2,
             model_height=text_height(self._font(9.5, medium=True, mono=True), header['model'], width-192, 14),
             title_height=text_height(self._font(12, medium=True), title, width-34, 18),
-            amount_height=max(text_height(self._font(11, medium=True), value, col_width, 18) for value in amounts),
+            amount_height=max(text_height(self._font(11, medium=True), value, col_width-8, 22) for _, value in amounts),
             note_height=text_height(self._font(9.5), cost['note'], width-34, 14),
+            breakdown_height=breakdown.height,
         )
 
     def _target_geometry(self, state, snap):
@@ -1107,6 +1116,10 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.setCursor(Qt.SizeFDiagCursor)
 
     def mouseDoubleClickEvent(self, event):
+        action, _, _ = self._hit_test(self._logical_pos(event.position()))
+        if event.button() == Qt.LeftButton and action in ('cost-turn', 'cost-session'):
+            self.mousePressEvent(event)
+            return
         if event.button() == Qt.LeftButton and self._last_body_click:
             self._last_body_click = False
             self.cycle_view_mode()
@@ -1190,6 +1203,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 self._show_toast('正在重新读取日志…')
         elif action == 'close':
             self.close(manual=True)
+        elif action in ('cost-turn', 'cost-session'):
+            self.toggle_cost_detail(action.removeprefix('cost-'))
         elif action == 'expand-pill':
             self._hold_pill = False
             self._expand_timer.stop()
@@ -1699,7 +1714,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         dot_color = self._tone_color(theme, snap['header']['status_tone'])
         self._draw_status_dot(p, pad + 4.0, 23.0, dot_color, snap['header']['pulse'])
         self._draw_toolbar(p, w, 12.0, theme, show_all=True)
-        layout = self._detail_layout(snap, DETAIL_WIDTH)
+        breakdown = self._cost_detail(snap['cost'], DETAIL_WIDTH)
+        layout = self._detail_layout(snap, DETAIL_WIDTH, breakdown)
         model = snap['header']['model']
         if model:
             p.setFont(self._font(9.5, medium=True, mono=True))
@@ -1960,11 +1976,32 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         p.setFont(self._font(11, medium=True))
         p.setPen(QColor(theme['fg']))
         p.drawText(QRectF(pad, y, w-2*pad, 17), Qt.AlignVCenter, '费用估算 · 人民币')
-        for i, (label, value) in enumerate((('本轮', cost['turn']), ('本对话', cost['session']))):
+        for i, (scope, label) in enumerate(cost_buttons(cost, self.cost_scope)):
             col = (w-2*pad)/2
-            rect = QRectF(pad+i*col, y+19, col-2, layout.basis_top-y-21)
+            action = 'cost-' + scope
+            rect = QRectF(pad+i*col, y+19, col-2, layout.detail_top-y-21)
+            selected = self.cost_scope == scope
+            if selected or self._hover_target == action:
+                self._draw_rounded_box(p, rect, 4, _qcolor(theme['accent'], 24))
             p.setFont(self._font(11, medium=True))
-            p.drawText(rect, WRAPPED_TEXT, f'{label}  {value}')
+            p.setPen(QColor(theme['accent'] if selected or self._hover_target == action else theme['fg']))
+            p.drawText(rect.adjusted(4, 0, -4, 0), WRAPPED_TEXT, label)
+            self._hit_regions.append((rect, action, '收起费用明细' if selected else '展开费用明细'))
+        if breakdown.height:
+            line_y = layout.detail_top + 3
+            p.setFont(self._font(10.5))
+            for i, (row, height) in enumerate(breakdown.rows):
+                x = pad
+                p.setPen(QColor(theme['muted'] if i == 0 else theme['fg']))
+                for j, (text, col) in enumerate(zip(row, breakdown.widths)):
+                    align = Qt.AlignLeft if j == 0 else Qt.AlignRight
+                    p.drawText(QRectF(x, line_y, col-4, height), align | Qt.AlignVCenter | Qt.TextWrapAnywhere, text)
+                    x += col
+                line_y += height
+            p.setPen(QColor(theme['muted']))
+            for text, height in breakdown.notes:
+                p.drawText(QRectF(pad, line_y, w-2*pad-4, height), WRAPPED_TEXT, text)
+                line_y += height
         p.setFont(self._font(9.5))
         p.setPen(QColor(theme['muted']))
         basis = 'Codex 企业公开价 · ' + ('汇率 ' + cost['fx_date'] if cost['fx_date'] else '等待汇率')

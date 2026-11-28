@@ -18,6 +18,8 @@ from costs import estimate
 from hud_model import (
     VIEW_MODES,
     build_hud_snapshot,
+    cost_buttons,
+    cost_detail_layout,
     cycle_view_mode,
     format_reset_countdown,
     normalize_view_mode,
@@ -91,6 +93,7 @@ class RuntimeEngine:
         self.price_catalog = PriceCatalog(self.meter.data)
         self.fetch_prices = False
         self.cost_key = self.cost = None
+        self.cost_scope = None
         self.pin = prefs['pin']
         self.scale = prefs['scale']
         self.render_scale = self.scale
@@ -311,6 +314,7 @@ class RuntimeEngine:
             return
         candidate = next((s for s in self.sessions if s['id'] == ident), None)
         if ident != self.thread:
+            self.cost_scope = None
             self.last_composer_reading = None
             self.reconnecting_thread = None
             self.composer_dots_started = None
@@ -708,6 +712,10 @@ class RuntimeEngine:
             self.cost = estimate(tail, state)
             self.cost_key = key
 
+    def toggle_cost_detail(self, scope):
+        self.cost_scope = None if self.cost_scope == scope else scope
+        self.draw()
+
     def refresh_official(self):
         now = time.time()
         if self.tail:
@@ -749,6 +757,7 @@ class RuntimeEngine:
         self.reconnecting_thread = None
         self.route_status = '登录状态变化 · 正在重新识别'
         self.cost_key = self.cost = None
+        self.cost_scope = None
         self.ipc = {'connected': False, 'ids': []}
         self.notice = None
         self.catalog_cache = CatalogRefresh(self.meter.home)
@@ -1205,6 +1214,8 @@ class Widget(RuntimeEngine):
         self.menu.add_command(label='退出此对话浮窗', command=lambda: self.close(manual=True))
 
         self.button_actions = {
+            'cost-turn': lambda: self.toggle_cost_detail('turn'),
+            'cost-session': lambda: self.toggle_cost_detail('session'),
             'expand': lambda: self.set_panel_open(True),
             'collapse': lambda: self.set_panel_open(False),
             'theme': self.cycle_skin,
@@ -1527,10 +1538,12 @@ class Widget(RuntimeEngine):
             self.detail_heading = f'{title} · {model}' if model else title
             self.detail_heading_height = self._text_height(self.detail_heading, 11, available, bold=True) + 4
             cost = snap['cost']
-            self.amount_height = max(16, self._text_height('本轮  '+cost['turn'], 12, available//2-6),
-                                     self._text_height('本对话  '+cost['session'], 12, available//2-6))
+            self.amount_height = max(18, *(self._text_height(text, 12, available//2-6)
+                                          for _, text in cost_buttons(cost, self.cost_scope)))
+            self.cost_detail = cost_detail_layout(cost, self.cost_scope, available,
+                                                 lambda text, space: self._text_height(text, 11, space))
             note_height = max(14, self._text_height(cost['note'], 10, available))
-            base_height = 236 + 24*len(windows) + self.detail_heading_height + 17 + self.amount_height + 2 + 14 + note_height + 14
+            base_height = 236 + 24*len(windows) + self.detail_heading_height + 17 + self.amount_height + 2 + self.cost_detail.height + 14 + note_height + 14
         self.logical_height = base_height + self.feedback_height
         self.render_scale = effective_scale(self.scale, self.logical_width, self.logical_height, self.host)
         if strip:
@@ -1562,6 +1575,7 @@ class Widget(RuntimeEngine):
             quota,
             snap['quota_caption'],
             tuple(snap['cost'].get(k) for k in ('turn', 'session', 'fx_date', 'note')),
+            (self.cost_scope, self.cost_detail) if full else None,
             snap['header']['model'],
             snap['header']['chat_title'],
             snap['header']['full_title'],
@@ -1701,10 +1715,29 @@ class Widget(RuntimeEngine):
         cost = snap['cost']
         y = 236 + dy + 24 * len(quota)
         self.text(16, y, '费用估算 · 人民币', 11, ink['muted'])
-        self.text(16, y+17, '本轮  ' + cost['turn'], 12, ink['fg'], width=(w-32)//2-6)
-        self.text(col2, y+17, '本对话  ' + cost['session'], 12, ink['fg'], width=(w-32)//2-6)
+        for i, (key, text) in enumerate(cost_buttons(cost, self.cost_scope)):
+            x, col = 16+i*((w-32)//2), (w-32)//2
+            action = 'cost-' + key
+            tags = ('button-' + action,)
+            self.canvas.create_rectangle(x, y+17, x+col-2, y+17+self.amount_height,
+                                         fill=ink['bg'], outline='', tags=tags)
+            color = ink['accent'] if self.cost_scope == key or self.hover_button == action else ink['fg']
+            self.text(x, y+17, text, 12, color, width=col-6, tags=tags)
         basis = 'Codex 企业公开价 · ' + ('汇率 ' + cost['fx_date'] if cost['fx_date'] else '等待汇率')
         basis_y = y+17+self.amount_height+2
+        if self.cost_detail.height:
+            line_y = basis_y + 3
+            for i, (row, height) in enumerate(self.cost_detail.rows):
+                x = 16
+                for j, (text, col) in enumerate(zip(row, self.cost_detail.widths)):
+                    self.text(x if j == 0 else x+col-4, line_y, text, 11, ink['muted'] if i == 0 else ink['fg'],
+                              anchor='nw' if j == 0 else 'ne', justify='left' if j == 0 else 'right', width=col-4)
+                    x += col
+                line_y += height
+            for text, height in self.cost_detail.notes:
+                self.text(16, line_y, text, 11, ink['muted'], width=w-36)
+                line_y += height
+            basis_y += self.cost_detail.height
         self.text(16, basis_y, basis, 10, ink['muted'])
         if cost['note']:
             self.text(16, basis_y+14, cost['note'], 10, ink['muted'], width=w-32)
@@ -1816,7 +1849,10 @@ class Widget(RuntimeEngine):
             click()
 
     def double_click(self, event):
-        if not any(tag.startswith(('button-', 'resize-')) for tag in self.canvas.gettags('current')):
+        tags = self.canvas.gettags('current')
+        if any(tag.startswith('button-cost-') for tag in tags):
+            return self.drag_start(event)
+        if not any(tag.startswith(('button-', 'resize-')) for tag in tags):
             self.cycle_view()
         return 'break'
 

@@ -81,8 +81,8 @@ class SessionTelemetry:
         if row['complete']:self.recent_revision+=1
 
     def _price_context(self, ident, p, at, *, thread_wide=False):
-        model, tier = price_identity(p)
-        if not model and not tier:
+        model, tier, effort = price_identity(p)
+        if not (model or tier or effort):
             return
         if model:
             self.price_models.add(model)
@@ -90,7 +90,7 @@ class SessionTelemetry:
                 self.model, self.model_at = model, at or 0
         if thread_wide or ident:
             contexts = self.price_settings if thread_wide else self._turn(ident)['price_contexts']
-            context = (at or 0, model, tier)
+            context = (at or 0, model, tier, effort)
             if context not in contexts:
                 contexts.append(context)
                 contexts.sort(key=lambda item: item[0])
@@ -262,23 +262,33 @@ class SessionTelemetry:
             previous=self.previous_native
             if previous and (at is None or (previous['at'] is not None and at<previous['at'])):return
             if previous and total==previous['usage']:return
-            self.previous_native=dict(at=at,usage=total,turn=ident)
+            total_has_reasoning = 'reasoning_output_tokens' in info['total_token_usage']
+            last_has_reasoning = last is not None and 'reasoning_output_tokens' in info['last_token_usage']
+            self.previous_native=dict(at=at,usage=total,turn=ident,has_reasoning=total_has_reasoning)
             row=self._turn(ident);delta=None;complete=True
             if previous:
+                has_reasoning = total_has_reasoning and previous['has_reasoning']
                 delta={k:total[k]-previous['usage'][k] for k in FIELDS}
+                if not has_reasoning:
+                    delta['reasoning_output_tokens'] = 0
                 if any(v<0 for v in delta.values()) or usage(delta) is None:
                     delta=last if last and all(last[k]<=total[k] for k in ('input_tokens','output_tokens')) else None
+                    has_reasoning = last_has_reasoning
                     complete=False
                 elif previous['turn']!=ident and (row['start'] is None or previous['at'] is None or previous['at']>row['start']):
                     complete=False
             else:
                 delta=last;complete=last==total
+                has_reasoning = last_has_reasoning
             if delta is None:complete=False
             row['fallback_complete'] &= complete
             row['fallback_observed'] |= delta is not None
             if delta:
-                model, tier = price_identity(dict(info, **{k:p[k] for k in ('model', 'service_tier') if k in p}))
-                row['price_fallback'].append((delta, at, model, tier))
+                model, tier, effort = price_identity({**info, **p})
+                if not has_reasoning and last_has_reasoning and all(delta[k] == last[k] for k in ('input_tokens','cached_input_tokens','output_tokens')):
+                    delta['reasoning_output_tokens'] = last['reasoning_output_tokens']
+                    has_reasoning = True
+                row['price_fallback'].append((delta, at, model, tier, effort, has_reasoning))
                 if model:self.price_models.add(model)
                 for k in FIELDS:row['fallback'][k]+=delta[k]
                 self.changed=True
@@ -293,18 +303,27 @@ class SessionTelemetry:
             return
         rid=p.get('response_id') or hashlib.sha256(json.dumps([obj.get('timestamp'),values,ident],sort_keys=True).encode()).hexdigest()
         key=(ident,rid);row=self._turn(ident)
-        model, tier = price_identity(p)
+        model, tier, effort = price_identity(p)
+        has_reasoning = 'reasoning_output_tokens' in p['usage']
         if model:self.price_models.add(model)
         if key in self.requests:
-            if self.requests[key]!=values:
+            old_at, old_model, old_tier, old_effort, old_has_reasoning = row['price_requests'][rid]
+            prior = self.requests[key]
+            if any(prior[k] != values[k] for k in FIELDS if k != 'reasoning_output_tokens' or (old_has_reasoning and has_reasoning)):
                 self.rejected_records+=1;row['rejected_usage']=True;self._touch(row);return
-            old_at, old_model, old_tier = row['price_requests'][rid]
-            enriched = (old_at if old_at is not None else at, old_model or model, old_tier or tier)
+            if not old_has_reasoning and has_reasoning:
+                row['canonical']['reasoning_output_tokens'] += values['reasoning_output_tokens'] - prior['reasoning_output_tokens']
+                self.requests[key] = values
+                if self.last_exact and self.last_exact['response_id'] == rid:
+                    self.last_exact['reasoning_output_tokens'] = values['reasoning_output_tokens']
+                self._touch(row)
+            enriched = (old_at if old_at is not None else at, old_model or model, old_tier or tier,
+                        old_effort or effort, old_has_reasoning or has_reasoning)
             if row['price_requests'][rid] != enriched:
                 row['price_requests'][rid] = enriched
                 self.price_revision += 1
         else:
-            row['price_requests'][rid] = (at, model, tier)
+            row['price_requests'][rid] = (at, model, tier, effort, has_reasoning)
             self.requests[key]=values;row['requests'].add(rid)
             row['request_times'].append(at)
             for k in FIELDS:row['canonical'][k]+=values[k]
