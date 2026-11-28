@@ -1,13 +1,13 @@
 {
   "name": "codex-usage-meter",
-  "version": "0.15.2",
-  "description": "超轻量磨砂悬浮 HUD 浮窗：胶囊自动展开、本轮/累计分组统计、端到端吞吐走势与账户额度预警。",
+  "version": "0.16.0",
+  "description": "在 Codex 输入栏显示本轮速度与累计 token，悬停展开对话统计和账户额度。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "requires_local_executor": true,
   "interface": {
     "displayName": "Codex 悬浮 HUD 用量浮窗",
-    "shortDescription": "极简悬浮胶囊，悬停展开本轮速度、推理占比、缓存命中与额度倒计时",
+    "shortDescription": "输入栏显示速度与累计用量，悬停查看本轮明细和额度",
     "brandColor": "#38BDF8"
   }
 }

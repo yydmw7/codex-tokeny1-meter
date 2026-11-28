@@ -10,7 +10,8 @@ import time
 
 
 VIEW_MODES = {
-    'auto': '自动胶囊 HUD（悬停展开）',
+    'auto': '输入栏统计条（悬停展开）',
+    'floating': '独立悬浮胶囊（悬停展开）',
     'compact': '常驻精简速率卡',
     'expanded': '常驻完整面板',
 }
@@ -502,6 +503,8 @@ def normalize_view_mode(value, minimal=False, compact=False):
 
 def cycle_view_mode(current):
     order = ('auto', 'compact', 'expanded')
+    if current == 'floating':
+        return 'compact'
     try:
         return order[(order.index(current) + 1) % len(order)]
     except ValueError:

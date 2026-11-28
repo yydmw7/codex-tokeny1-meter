@@ -16,7 +16,7 @@ SKINS = {
 
 DEFAULT_SKIN = 'obsidian'
 
-VIEW_MODE_KEYS = ('auto', 'compact', 'expanded')
+VIEW_MODE_KEYS = ('auto', 'floating', 'compact', 'expanded')
 
 # Rich theme definitions consumed by both PySide6 Acrylic HUD and Tk fallback.
 HUD_THEMES = {

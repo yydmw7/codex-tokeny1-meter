@@ -1,16 +1,16 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "codex-usage-meter",
-  "version": "0.15.2",
-  "description": "超轻量磨砂悬浮 HUD 浮窗：胶囊自动展开、本轮/累计分组统计、端到端吞吐走势与账户额度预警。",
+  "version": "0.16.0",
+  "description": "在 Codex 输入栏显示本轮速度与累计 token，悬停展开对话统计和账户额度。",
   "license": "MIT",
   "extensions": {
     "com.openai": {
       "requires_local_executor": true,
       "interface": {
         "displayName": "Codex 悬浮 HUD 用量浮窗",
-        "shortDescription": "极简悬浮胶囊，悬停展开本轮速度、推理占比、缓存命中与额度倒计时",
-        "longDescription": "逐对话绑定的磨砂玻璃悬浮 HUD（PySide6 优先，自动回退 Tkinter）：默认极简胶囊常驻，悬停/点击平滑展开本轮实时与对话累计分组面板、模型名、耗时、推理占比、缓存命中率、多轮速率走势与低额度预警。",
+        "shortDescription": "输入栏显示速度与累计用量，悬停查看本轮明细和额度",
+        "longDescription": "用量条停靠在当前 Codex 对话的权限按钮与模型选择器之间，宽度随可用空间调整。悬停查看本轮输出、耗时、推理占比、对话累计、缓存命中率和账户额度。支持独立浮窗、PySide6 与 Tkinter。",
         "developerName": "Local Tools",
         "category": "Productivity",
         "capabilities": [

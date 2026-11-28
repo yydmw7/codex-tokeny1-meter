@@ -13,6 +13,7 @@ from tkinter import ttk
 
 from accounts import AccountBoundary, snapshot
 from catalog import CatalogRefresh, read_catalog
+from composer import ComposerStrip, free_composer_slot
 from hud_model import (
     VIEW_MODES,
     build_hud_snapshot,
@@ -139,6 +140,7 @@ class RuntimeEngine:
         self.load_target = None
         self.ipc = {'connected': False, 'ids': []}
         self.host = None
+        self.composer_strip = None
         self.app_active = False
         self.route_source = '等待窗口'
         self.error = None
@@ -347,6 +349,8 @@ class RuntimeEngine:
         self.bind(ident)
 
     def redock(self):
+        if self.composer_strip:
+            self.set_view_mode('floating')
         self.manual = False
         self.placement.reset(self.host)
         if self.host:
@@ -364,6 +368,10 @@ class RuntimeEngine:
 
     def _position_for_size(self, frame, width, height):
         return self.placement.position(frame, width, height)
+
+    def refresh_composer_strip(self):
+        self.composer_strip = (ComposerStrip.fit(self.host, self.scale)
+                               if self.host and self.host.get('composer_slot') and self.view_mode == 'auto' else None)
 
     def capture_loop(self):
         delay = 1
@@ -476,7 +484,10 @@ class RuntimeEngine:
             if not data.get('failures') and not data.get('error'):
                 self._ui_hide()
             return
-        frame = self._ui_frame(active[0])
+        frame = active[0]
+        if 'composer_controls' in frame:
+            frame = dict(frame, composer_slot=free_composer_slot(frame['composer_controls']))
+        frame = self._ui_frame(frame)
         if self.host and self.host.get('hwnd') != frame.get('hwnd'):
             self.drag_end()
             self.manual = False
@@ -487,9 +498,22 @@ class RuntimeEngine:
         self.host = frame
         self.app_active = True
         self.attached = True
-        self.position(frame)
-        if not self.visible:
-            self._ui_show()
+        self.refresh_composer_strip()
+        self._route_frame(frame)
+        if 'composer_slot' in frame and self.view_mode == 'auto':
+            self.manual = False
+            if self.composer_strip:
+                self.draw()
+                if not self.visible:
+                    self._ui_show()
+            elif self.visible:
+                self._ui_hide()
+        else:
+            self.position(frame)
+            if not self.visible:
+                self._ui_show()
+
+    def _route_frame(self, frame):
         if not self.follow:
             # Manual binding has no route-resolution pass, but must recover transient reads.
             if self.error and self.load_target and time.monotonic() >= self.retry_at:
@@ -755,6 +779,11 @@ class RuntimeEngine:
             'status': self.status,
             'ui_backend': getattr(self, 'ui_backend', 'tk'),
             'view_mode': getattr(self, 'view_mode', 'auto'),
+            'composer_strip': (
+                {'x': self.composer_strip.x, 'y': self.composer_strip.y,
+                 'size': self.composer_strip.size, 'show_total': self.composer_strip.logical_width == ComposerStrip.wide}
+                if self.composer_strip else None
+            ),
             'throughput': self.performance,
             'exact_turn_output': self.tail.observed_output if self.tail else None,
             'display_rate': self.rate if not self.loading else None,
@@ -986,7 +1015,7 @@ class Widget(RuntimeEngine):
         self.menu.add_separator()
         self.pin_var = tk.BooleanVar(value=self.pin)
         self.menu.add_checkbutton(label='锁定位置', variable=self.pin_var, command=self.toggle_pin)
-        self.menu.add_command(label='恢复右下角默认位置', command=self.redock)
+        self.menu.add_command(label='恢复独立浮窗右下角位置', command=self.redock)
         self.session_menu = tk.Menu(self.menu, tearoff=False)
         self.session_menu.add_command(label='自动跟随当前对话', command=self.enable_follow)
         self.session_menu.add_command(label='手动选择对话…', command=self.choose)
@@ -1034,6 +1063,7 @@ class Widget(RuntimeEngine):
 
     def _ui_hide(self):
         self.root.withdraw()
+        self.hover = False
         self.visible = False
 
     def _ui_pos(self):
@@ -1125,8 +1155,8 @@ class Widget(RuntimeEngine):
                 allowed.add(self.native_handle)
             hover = bool(
                 point
-                and x <= point[0] < x + self.width
-                and y <= point[1] < y + self.height
+                and ((x <= point[0] < x + self.width and y <= point[1] < y + self.height)
+                     or (self.composer_strip and self.composer_strip.contains_anchor(*point)))
                 and self.desktop_colors.foreground() in allowed
             )
             if hover != self.hover:
@@ -1203,9 +1233,49 @@ class Widget(RuntimeEngine):
             return self.read_message()
         return None
 
+    def _place_composer(self, position, width, height):
+        x, y = position
+        if (width, height) != (self.width, self.height) or self._ui_pos() != position:
+            self.root.geometry(f'{width}x{height}+{x}+{y}')
+        self.width, self.height = width, height
+
+    def _draw_composer_strip(self, strip, snap):
+        self.logical_width, self.logical_height = strip.logical_width, strip.height
+        self.render_scale = self.canvas.ui_scale = strip.scale
+        self._place_composer((strip.x, strip.y), *strip.size)
+        speed = snap['turn']['speed_value'] + ' tok/s'
+        total = '累计 ' + snap['session']['total_text']
+        ink = self.themes['header']
+        paint = ('composer', speed, total, strip.logical_width, strip.scale, tuple(ink.items()))
+        if paint == getattr(self, 'last_paint', None):
+            return
+        self.canvas.delete('all')
+        self.motion_items = []
+        self.update_motion()
+        w, h = strip.logical_width, strip.height
+        self.canvas.create_line(h/2, h/2, w-h/2, h/2, width=h-1, capstyle='round', fill=ink['bg'])
+        if w == strip.wide:
+            self.text(w/4, h/2, speed, 12, ink['fg'], mono=True, bold=True, anchor='center')
+            self.canvas.create_line(w/2, 6, w/2, h-6, fill=ink['dim'])
+            self.text(3*w/4, h/2, total, 12, ink['muted'], anchor='center')
+        else:
+            self.text(w/2, h/2, speed, 12, ink['fg'], mono=True, bold=True, anchor='center')
+        self.last_paint = paint
+
     def draw(self):
         snap = self.hud_snapshot()
-        full = not self.minimal and not self.compact
+        state = (self.thread, self.loading)
+        if state != self.last_render:
+            self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
+            self.history = self.history[-30:]
+            self.last_render = state
+        strip = self.composer_strip
+        if strip and not self.hover:
+            self._draw_composer_strip(strip, snap)
+            return
+        minimal = self.minimal and not strip
+        compact_view = self.compact and not strip
+        full = not minimal and not compact_view
         feedback = self.feedback_line()
         status = self.speed_status(feedback)
         speed = self.speed_readout()
@@ -1225,18 +1295,23 @@ class Widget(RuntimeEngine):
                     totals.get('cached_input_tokens'),
                 )
             )
-        self.logical_width = 236 if self.minimal else 326
+        self.logical_width = 236 if minimal else 326
         self.feedback_height = 38 if feedback else 0
-        base_height = 100 if self.minimal else (120 if self.compact else 264 + (24 if len(windows) >= 2 else 0))
+        base_height = 100 if minimal else (120 if compact_view else 264 + (24 if len(windows) >= 2 else 0))
         self.logical_height = base_height + self.feedback_height
         self.render_scale = effective_scale(self.scale, self.logical_width, self.logical_height, self.host)
+        if strip:
+            self.render_scale = strip.panel_scale(self.render_scale, self.logical_width, self.logical_height)
+            width, height = round(self.logical_width*self.render_scale), round(self.logical_height*self.render_scale)
+            self._place_composer(strip.panel_position(width, height), width, height)
         active = bool(self.tail and self.tail.active)
         quota = tuple((row.get('window_minutes'), row.get('remaining_percent'), row.get('resets_at')) for row in windows)
         paint = (
             self.render_scale,
             self.skin,
-            self.minimal,
-            self.compact,
+            minimal,
+            compact_view,
+            bool(strip),
             self.hover,
             self.hover_button,
             self.pin,
@@ -1268,12 +1343,6 @@ class Widget(RuntimeEngine):
             self.root.geometry(f'{width}x{height}')
             if self.host:
                 self.position(self.host)
-        state = (self.thread, self.loading)
-        if state != self.last_render:
-            self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
-            self.history = self.history[-30:]
-            self.last_render = state
-
         self.canvas.ui_scale = self.render_scale
         self.canvas.delete('all')
         self.motion_items = []
@@ -1281,11 +1350,12 @@ class Widget(RuntimeEngine):
         if not self.transparent_body:
             border = self.themes['header'].get('border', self.themes['header']['dim'])
             self.canvas.create_rectangle(0, 0, self.logical_width - 1, self.logical_height - 1, outline=border, width=1)
-        self.draw_drag_handle()
-        self.draw_heading(status, snap)
-        self.draw_readout(speed, average, snap)
+        if not strip:
+            self.draw_drag_handle()
+        self.draw_heading(status, snap, minimal)
+        self.draw_readout(speed, average, snap, minimal)
         if feedback:
-            y = 96 if self.minimal else 116
+            y = 96 if minimal else 116
             ink = self.themes['speed']
             action_tag = 'button-retry' if snap['feedback']['action'] != 'choose' else 'button-chat'
             self.canvas.create_rectangle(
@@ -1304,48 +1374,49 @@ class Widget(RuntimeEngine):
             )
         if full:
             self.draw_usage(usage, quota, snap)
-        self.draw_resize_handles()
+        if not strip:
+            self.draw_resize_handles()
         self.update_motion()
         self.last_paint = paint
 
-    def draw_heading(self, status, snap):
+    def draw_heading(self, status, snap, minimal):
         w = self.logical_width
         ink = self.themes['header']
         if self.hover:
-            buttons = [('theme', '◐'), ('mode', '▫' if self.minimal else '▪'), ('pin', '锁' if self.pin else '移')]
-            if not self.minimal:
+            buttons = [('theme', '◐'), ('mode', '▫' if minimal else '▪'), ('pin', '锁' if self.pin else '移')]
+            if not minimal:
                 buttons.append(('fold', '+' if self.compact else '−'))
             buttons.append(('close', '×'))
             for i, (action, label) in enumerate(buttons):
                 self.button(w - 12 - (len(buttons) - i) * 23, action, label)
         else:
             dur = snap['turn']['duration_text']
-            suffix = f' · {dur}' if dur != '—' and not self.minimal else ''
+            suffix = f' · {dur}' if dur != '—' and not minimal else ''
             label = (status if self.follow else '固定 · ' + status) + suffix
             self.text(w - 16, 8, label, 10, ink['muted'], anchor='ne')
         left = 28 if self.hover else 16
-        heights = (3, 5, 9, 6, 4, 7, 10, 6, 4, 3, 5, 3) if self.minimal and not self.hover else (4, 7, 10)
+        heights = (3, 5, 9, 6, 4, 7, 10, 6, 4, 3, 5, 3) if minimal and not self.hover else (4, 7, 10)
         self.motion_palette = [mix(ink['accent'], ink['bg'], n / 12) for n in range(13)]
         for i, h in enumerate(heights):
             x = left + i * 5
             item = self.canvas.create_rectangle(x, 21 - h, x + 3, 21, outline='', tags=('speed-motion',))
             self.motion_items.append(item)
-        if self.minimal and self.hover:
+        if minimal and self.hover:
             self.text(48, 8, status, 10, ink['muted'])
-        elif not self.minimal:
+        elif not minimal:
             title = snap['header']['chat_title']
             model = snap['header']['model']
             heading = f'{title} · {model}' if (model and not self.hover) else title
             self.text(left + 20, 7, heading[:16], 11, ink['fg'], bold=True)
 
-    def draw_readout(self, value, average, snap):
+    def draw_readout(self, value, average, snap, minimal):
         ink = self.themes['speed']
         w = self.logical_width
-        top, step = (30, 5) if self.minimal else (36, 6)
+        top, step = (30, 5) if minimal else (36, 6)
         step = max(1, min(step, (w - 82) // digit_cells(value)))
         end = digits(self.canvas, 16, top, value, step, ink['fg'])
         self.text(end + 4, top + 7 * step + 1, 'tok/s', 12, ink['muted'], anchor='sw', mono=True)
-        y = 74 if self.minimal else 90
+        y = 74 if minimal else 90
         self.text(16, y, '近 2 轮均速', 11, ink['muted'])
         self.text(
             w - 28,
@@ -1413,7 +1484,7 @@ class Widget(RuntimeEngine):
             self.drag_offset = None
             self._pressed_button = button
             return 'break'
-        if self.pin:
+        if self.pin or getattr(self, 'composer_strip', None):
             self.drag_offset = None
             return
         self.drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
@@ -1532,6 +1603,7 @@ class Widget(RuntimeEngine):
     def set_scale(self, value):
         self.drag_end()
         self.scale = normalize_scale(value)
+        self.refresh_composer_strip()
         self.scale_var.set(self.scale)
         self.color_sample_at = 0
         self.draw()
@@ -1565,8 +1637,9 @@ class Widget(RuntimeEngine):
         self.view_mode = mode
         if hasattr(self, 'view_var'):
             self.view_var.set(mode)
-        self.minimal = mode == 'auto'
+        self.minimal = mode in ('auto', 'floating')
         self.compact = mode == 'compact'
+        self.refresh_composer_strip()
         if hasattr(self, 'minimal_var'):
             self.minimal_var.set(self.minimal)
         self.save_preferences()
@@ -1617,6 +1690,7 @@ class Widget(RuntimeEngine):
         self.minimal_var.set(self.minimal)
         if hasattr(self, 'view_mode'):
             self.view_mode = 'auto' if self.minimal else ('compact' if getattr(self, 'compact', False) else 'expanded')
+            self.refresh_composer_strip()
         self.save_preferences()
         self.color_sample_at = 0
         self.draw()
