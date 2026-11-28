@@ -710,9 +710,12 @@ class RuntimeEngine:
         if self.fetch_prices:
             catalog.refresh(tail.price_models, tail.model)
         state = catalog.state
-        key = (tail.price_epoch, tail.price_revision, tail.turn, state)
+        browser = self.round_browser
+        if self.cost_scope == 'turn' and browser.request_turn != tail.turn:
+            browser.close_requests()
+        key = (tail.price_epoch, tail.price_revision, tail.turn, state, browser.request_turn)
         if key != self.cost_key:
-            self.cost = estimate(tail, state)
+            self.cost = estimate(tail, state, request_turn=browser.request_turn)
             self.cost_key = key
 
     def toggle_cost_detail(self, scope):
@@ -721,8 +724,13 @@ class RuntimeEngine:
         self.draw()
 
     def navigate_cost_rounds(self, action):
-        if self.cost_scope == 'session' and self.cost and not self.loading:
-            self.round_browser.navigate(action.removeprefix('cost-round-'), self.cost.get('rounds', ()))
+        action = action.removeprefix('cost-round-')
+        if self.cost and not self.loading and (self.cost_scope == 'session' or
+                                               self.cost_scope == 'turn' and action.startswith('requests-')):
+            current = self.cost.get('turn_id') if self.cost_scope == 'turn' else None
+            self.round_browser.navigate(action, self.cost.get('rounds', ()), current=current)
+            if self.round_browser.request_turn and action.startswith('requests-open-'):
+                self.sync_performance()
             self.draw()
 
     def refresh_official(self):
@@ -951,10 +959,10 @@ class RuntimeEngine:
         return snap
 
     def build_status_payload(self, geometry_str=''):
-        # Keep full questions in memory. The periodic status files only need aggregate usage.
+        # Questions and per-request data belong in the panel, not the periodic status files.
         cost_status = None
         if self.cost and self.tail and not self.loading:
-            cost_status = {k: v for k, v in self.cost.items() if k != 'rounds'}
+            cost_status = {k: v for k, v in self.cost.items() if k not in ('turn_id', 'rounds')}
         return {
             'pid': os.getpid(),
             'thread_id': self.thread,

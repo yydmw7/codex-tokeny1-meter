@@ -9,7 +9,7 @@ import math
 import time
 from dataclasses import dataclass
 from routing import needs_chat_selection
-from round_history import effort_name, round_layout, speed_name
+from round_history import effort_name, request_layout, round_layout, speed_name
 
 
 VIEW_MODES = {
@@ -489,15 +489,25 @@ def cost_detail_layout(cost, scope, width, measure, browser=None):
     entries = detail.get('categories') or []
     cells, notes = [], []
     round_cells, round_height = (), 0
-    if scope == 'session' and browser is not None and 'rounds' in cost:
+    if browser is not None and 'rounds' in cost:
         rounds = cost['rounds']
-        round_cells, round_height = round_layout(rounds, cost.get('round_count', len(rounds)), browser, width, measure)
-        if browser.opened:
-            selected = browser.selection(rounds)
-            if not selected:
-                return CostDetail(widths, (), (), round_height+6, round_cells, round_height)
-            entries = selected['categories']
-            detail = dict(speeds=selected.get('premiums', ()), efforts=[])
+        if scope == 'turn':
+            selected = next((row for row in rounds if row['id'] == cost.get('turn_id')), None)
+        else:
+            selected = browser.selection(rounds) if browser.opened else None
+        if selected and browser.request_turn == selected['id']:
+            round_cells, round_height = request_layout(selected, browser, width, measure)
+            return CostDetail(widths, (), (), round_height+6, round_cells, round_height)
+        if scope == 'session':
+            round_cells, round_height = round_layout(rounds, cost.get('round_count', len(rounds)), browser, width, measure)
+            if browser.opened:
+                if not selected:
+                    return CostDetail(widths, (), (), round_height+6, round_cells, round_height)
+                entries = selected['categories']
+                detail = dict(speeds=selected.get('premiums', ()), efforts=[])
+        if selected and 'request_count' in selected:
+            link, round_height = request_layout(selected, browser, width, measure, top=round_height)
+            round_cells += link
     if not entries or all(entry['tokens'] is None for entry in entries):
         notes.append('等待用量记录')
     else:

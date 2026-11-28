@@ -111,7 +111,8 @@ class SessionTelemetry:
                                          'rejected_usage':False,'request_times':[],'reported_usage':None,'reported_at':None,
                                          'fallback_complete':True,'fallback_observed':False,'elapsed_anchor':None,
                                          'revision':0,'performance_cache':None,'completion_conflict':False,
-                                         'price_contexts':[], 'price_requests':{}, 'price_fallback':[], 'questions':{}})
+                                         'price_contexts':[], 'price_requests':{}, 'price_fallback':[], 'questions':{},
+                                         'unmeasured_requests':{}, 'anonymous_requests':False})
 
     def _remember_question(self, p, content, at, context_turn):
         meta = p.get('internal_chat_message_metadata_passthrough')
@@ -367,15 +368,33 @@ class SessionTelemetry:
         if typ!='token_usage_record':return
         if p.get('thread_id') and p['thread_id']!=self.session:return
         ident=p.get('turn_id') or context_turn or self.turn or 'unknown'
+        row = self._turn(ident)
+        rid = p.get('response_id')
+        rid = rid if isinstance(rid, str) and rid else None
+        model, tier, effort = price_identity(p)
+        if model:
+            self.price_models.add(model)
         values=usage(p.get('usage'))
         if values is None:
-            self.rejected_records+=1;row=self._turn(ident);row['rejected_usage']=True;self._touch(row)
+            self.rejected_records += 1
+            if rid:
+                if rid not in row['requests']:
+                    row['unmeasured_requests'].setdefault(rid, (at, model, tier, effort))
+            else:
+                row['rejected_usage'] = True
+            self._touch(row)
             return
-        rid=p.get('response_id') or hashlib.sha256(json.dumps([obj.get('timestamp'),values,ident],sort_keys=True).encode()).hexdigest()
-        key=(ident,rid);row=self._turn(ident)
-        model, tier, effort = price_identity(p)
+        if rid is None:
+            row['anonymous_requests'] = True
+            rid = hashlib.sha256(json.dumps([obj.get('timestamp'),values,ident],sort_keys=True).encode()).hexdigest()
+        key = (ident, rid)
+        pending = row['unmeasured_requests'].pop(rid, None)
+        if pending:
+            old_at, old_model, old_tier, old_effort = pending
+            model, tier, effort = model or old_model, tier or old_tier, effort or old_effort
+        else:
+            old_at = None
         has_reasoning = 'reasoning_output_tokens' in p['usage']
-        if model:self.price_models.add(model)
         if key in self.requests:
             old_at, old_model, old_tier, old_effort, old_has_reasoning = row['price_requests'][rid]
             prior = self.requests[key]
@@ -393,7 +412,7 @@ class SessionTelemetry:
                 row['price_requests'][rid] = enriched
                 self.price_revision += 1
         else:
-            row['price_requests'][rid] = (at, model, tier, effort, has_reasoning)
+            row['price_requests'][rid] = (old_at if old_at is not None else at, model, tier, effort, has_reasoning)
             self.requests[key]=values;row['requests'].add(rid)
             row['request_times'].append(at)
             for k in FIELDS:row['canonical'][k]+=values[k]
@@ -422,7 +441,7 @@ class SessionTelemetry:
         if not row:return result
         if not row['requests'] and not row['fallback']['total_tokens']:return result
         output=self.turn_usage(ident)['output_tokens'];result['output_tokens']=output
-        if row['failed'] or row['rejected_usage']:return result
+        if row['failed'] or row['rejected_usage'] or row['unmeasured_requests']:return result
         if self.active:
             if row['start'] is None or not (row['requests'] or row['fallback']['total_tokens']):return result
             seconds=now-row['start']
@@ -443,7 +462,8 @@ class SessionTelemetry:
         if not row:return result
         if not row['requests'] and not row['fallback']['total_tokens']:return result
         output=self.turn_usage(ident)['output_tokens'];result['output_tokens']=output
-        if not row['complete'] or row['failed'] or row['rejected_usage'] or row['completion_conflict'] or not row['duration_ms']:return result
+        if (not row['complete'] or row['failed'] or row['rejected_usage'] or row['unmeasured_requests']
+                or row['completion_conflict'] or not row['duration_ms']):return result
         if not row['requests'] and not row['fallback_complete']:return result
         if row['reported_usage'] and row['canonical']['output_tokens']!=row['reported_usage']['output_tokens']:return result
         if row['requests'] and any(t is None or row['end'] is None or t>row['end'] or (row['start'] is not None and t<row['start']) for t in row['request_times']):return result

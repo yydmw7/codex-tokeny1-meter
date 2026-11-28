@@ -79,8 +79,113 @@ class TurnLedgerTests(unittest.TestCase):
         self.assertIn('部分', cost['rounds'][-1]['amount'])
         self.assertIn('部分', cost['rounds'][-1]['categories'][0]['amount'])
 
+    def test_request_drilldown_uses_the_same_units_quotes_and_effective_settings(self):
+        self.record('event_msg', 0, dict(type='task_started', turn_id='a'))
+        self.record('turn_context', 1, dict(turn_id='a', model='gpt-a', effort='max', service_tier='default'))
+        small = usage(101, 100, 1)
+        first = dict(turn_id='a', response_id='first', usage=small)
+        self.record('event_msg', 2, dict(type='token_count', turn_id='a', info=dict(last_token_usage=small, total_token_usage=small)))
+        self.record('event_msg', 3, dict(type='thread_settings_applied',
+                    thread_settings=dict(model='gpt-b', reasoning_effort='high', service_tier='priority')))
+        self.record('token_usage_record', 4, dict(turn_id='a', response_id='second', usage=usage(), reasoning_effort='low'))
+        for _ in range(2):
+            self.record('token_usage_record', 2, first)
+        self.record('event_msg', 5, dict(type='task_started', turn_id='b'))
+        self.record('token_usage_record', 6, dict(turn_id='b', response_id='third', model='unpublished', usage=small))
+        base = estimate(self.tail, state())
+        self.assertTrue(all('requests' not in row for row in base['rounds']))
+        cost = estimate(self.tail, state(), request_turn='a')
+        a, b = cost['rounds']
+        self.assertEqual((a['request_count'], b['request_count'], a['request_coverage']), (2, 1, 'recorded'))
+        self.assertNotIn('requests', b)
+        self.assertEqual((cost['session'], cost['breakdown']), (base['session'], base['breakdown']))
+        first, second = a['requests']
+        self.assertEqual([(r['number'], r['id'], r['model'], r['effort'], r['tier'], r['multiplier']) for r in a['requests']],
+                         [(1, 'first', 'gpt-a', 'max', 'standard', '1'), (2, 'second', 'gpt-b', 'low', 'fast', '2')])
+        self.assertEqual(first['categories'], [dict(tokens=1, amount='¥0.000056'), dict(tokens=100, amount='¥0.00028'),
+                                                dict(tokens=1, amount='¥0.00028')])
+        self.assertEqual((first['amount'], second['amount'], second['surcharge'], a['amount']),
+                         ('¥0.000616', '¥28.70', '¥14.35', '¥28.70'))
+        self.assertEqual([x['tokens']+y['tokens'] for x, y in zip(first['categories'], second['categories'])],
+                         [x['tokens'] for x in a['categories']])
+        unpriced = estimate(self.tail, state(), request_turn='b')['rounds'][1]['requests'][0]
+        self.assertEqual((unpriced['model'], unpriced['effort'], unpriced['amount']), ('unpublished', '', '待定价'))
+        catalog, failed = state()
+        del catalog['fx']
+        no_fx = estimate(self.tail, (catalog, failed), request_turn='a')['rounds'][0]['requests'][0]
+        self.assertEqual(no_fx['categories'][0], dict(tokens=1, amount='待汇率'))
+
+    def test_snapshot_only_waiting_unknown_usage_and_recovery_are_distinct(self):
+        self.record('event_msg', 0, dict(type='task_started', turn_id='a'))
+        self.record('turn_context', 1, dict(turn_id='a', model='gpt-a', effort='max', service_tier='priority'))
+        def row():
+            return estimate(self.tail, state(), request_turn='a')['rounds'][0]
+        self.assertEqual((row()['request_coverage'], row()['requests']), ('waiting', []))
+        self.record('event_msg', 2, dict(type='token_count', turn_id='a',
+                    info=dict(last_token_usage=usage(), total_token_usage=usage())))
+        self.assertEqual((row()['request_coverage'], row()['request_count'], row()['requests']), ('aggregate', 0, []))
+        item = dict(turn_id='a', response_id='known')
+        for _ in range(2):
+            self.record('token_usage_record', 3, item)
+        self.assertEqual((row()['request_count'], row()['request_coverage']), (1, 'partial'))
+        pending = row()['requests'][0]
+        self.assertEqual((pending['effort'], pending['multiplier'], pending['amount']), ('max', '2', '待用量'))
+        self.assertEqual(pending['categories'][0], dict(tokens=None, amount='待用量'))
+        self.record('token_usage_record', 4, dict(**item, usage=usage()))
+        self.assertEqual((row()['request_count'], row()['request_coverage'], row()['amount']), (1, 'recorded', '¥114.80'))
+        self.assertEqual(row()['requests'][0]['amount'], row()['amount'])
+
+    def test_unidentified_and_zero_token_records_preserve_what_the_log_proves(self):
+        self.record('token_usage_record', 0, dict(turn_id='a', model='gpt-a', usage=usage(0, 0, 0)))
+        self.record('token_usage_record', 0, dict(turn_id='a', model='gpt-a', usage=usage(0, 0, 0)))
+        row = estimate(self.tail, state(), request_turn='a')['rounds'][0]
+        self.assertEqual((row['request_count'], row['request_coverage']), (1, 'partial'))
+        item = row['requests'][0]
+        self.assertEqual((item['amount'], item['tier'], item['multiplier']), ('¥0.00', '', '1'))
+        self.assertEqual([c['tokens'] for c in item['categories']], [0, 0, 0])
+
 
 class RoundNavigationTests(unittest.TestCase):
+    def test_request_paging_keeps_the_historical_or_current_turn_and_anchor(self):
+        cats = [dict(tokens=12, amount='¥0.001') for _ in range(3)]
+        rows = [dict(id='turn', number=1, question='问题', amount='¥0.02', efforts=['max'], speeds=[('fast','2')],
+                     categories=cats, request_count=5, request_coverage='recorded')]
+        items = [dict(id=str(n), number=n, at=None, model='gpt-a', tier='fast', effort='max', multiplier='2',
+                      categories=cats, surcharge='¥0.0015', amount='¥0.003') for n in range(1, 7)]
+        cost = dict(rounds=rows, turn_id='turn', breakdown=dict(turn=dict(categories=cats, speeds=[], efforts=[])))
+        for scope in ('session', 'turn'):
+            with self.subTest(scope=scope):
+                rows[0].update(requests=items[:5], request_count=5)
+                browser = RoundBrowser()
+                def nav(action):
+                    browser.navigate(action, rows, current='turn' if scope == 'turn' else None)
+                def sheet():
+                    return cost_detail_layout(cost, scope, 300, lambda text, width: 13, browser)
+                if scope == 'session':
+                    nav('open')
+                    nav('pick-turn')
+                self.assertIn('按请求查看  ›', [c.text for c in sheet().round_cells])
+                nav('requests-open-stale')
+                self.assertIsNone(browser.request_turn)
+                nav('requests-open-turn')
+                def numbers():
+                    return [c.text for c in sheet().round_cells if c.text.endswith('次') and c.text.startswith('第')]
+                self.assertEqual(numbers(), ['第 5 次', '第 4 次'])
+                self.assertEqual(sum(c.text == '普通输入' for c in sheet().round_cells), 2)
+                nav('requests-older')
+                self.assertEqual(numbers(), ['第 3 次', '第 2 次'])
+                rows[0].update(requests=items, request_count=6)
+                self.assertEqual(numbers(), ['第 3 次', '第 2 次'])
+                nav('requests-latest')
+                self.assertEqual(numbers(), ['第 6 次', '第 5 次'])
+                nav('requests-first')
+                self.assertEqual(numbers(), ['第 2 次', '第 1 次'])
+                nav('requests-newer')
+                self.assertEqual(numbers(), ['第 4 次', '第 3 次'])
+                nav('requests-back')
+                self.assertIsNone(browser.request_turn)
+                self.assertEqual(sheet().rows[1][0], ('普通输入', '12', '¥0.001'))
+
     def test_history_anchor_and_full_question_survive_refresh_and_paging(self):
         category = [dict(tokens=100,amount='¥1.00') for _ in range(3)]
         rows = [dict(id=str(i), number=i, amount='¥3.00', question='问' * 360+str(i),

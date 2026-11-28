@@ -106,6 +106,23 @@ def price_sample(tokens, model, tier, at, catalog):
     return sum(amounts) if amounts is not None else None
 
 
+def _yuan(usd, fx, places=2):
+    if usd is None:
+        return '待定价'
+    if not fx:
+        return '待汇率'
+    cny = usd * Decimal(fx['cny']) / Decimal(fx['usd'])
+    step = Decimal(1).scaleb(-places)
+    rounded = cny.quantize(step, rounding=ROUND_HALF_UP)
+    if cny and not rounded:
+        return f'<¥{step:f}'
+    amount = f'{rounded:,.{places}f}'
+    if places > 2:
+        whole, fraction = amount.split('.')
+        amount = whole + '.' + fraction.rstrip('0').ljust(2, '0')
+    return '¥' + amount
+
+
 def _amount(usd, priced, missing, incomplete, fx, recorded):
     if not recorded:
         return '—'
@@ -113,10 +130,19 @@ def _amount(usd, priced, missing, incomplete, fx, recorded):
         return '待定价' if missing else '待记录'
     if not fx:
         return '待汇率'
-    cny = usd * Decimal(fx['cny']) / Decimal(fx['usd'])
-    rounded = cny.quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
-    amount = '<¥0.01' if cny and not rounded else f'¥{rounded:,.2f}'
-    return amount + ('（部分）' if incomplete or missing else '')
+    return _yuan(usd, fx) + ('（部分）' if incomplete or missing else '')
+
+
+def _request_detail(rid, at, model, tier, effort, multiplier, quote, fx):
+    def amount(value):
+        return _yuan(value, fx, places=6) if quote else '待用量'
+    units = quote.units if quote else (None,) * 3
+    amounts = quote.amounts if quote else None
+    return dict(id=rid, at=at, model=model, tier=tier, effort=effort,
+                multiplier=str(multiplier) if multiplier is not None else None,
+                categories=[dict(tokens=n, amount=amount(value)) for n, value in zip(units, amounts or (None,) * 3)],
+                amount=amount(sum(amounts) if amounts is not None else None),
+                surcharge=amount(quote.premium if quote else None) if multiplier and multiplier > 1 else None)
 
 
 @dataclass
@@ -193,7 +219,7 @@ class _Scope:
         return total, dict(categories=categories, speeds=speeds, efforts=efforts)
 
 
-def estimate(tail, state):
+def estimate(tail, state, *, request_turn=None):
     catalog, failed = state
     fx = catalog.get('fx', {}).get('data')
     session = _Scope()
@@ -207,16 +233,17 @@ def estimate(tail, state):
         turn = _Scope()
         observed = [0, 0, 0]
         canonical = row['requests']
+        requests = [] if ident == request_turn else None
         if canonical:
-            samples = ((tail.requests[(ident, rid)], *row['price_requests'][rid]) for rid in canonical)
+            samples = ((rid, tail.requests[(ident, rid)], *meta) for rid, meta in row['price_requests'].items())
         else:
-            samples = iter(row['price_fallback'])
+            samples = ((None, *sample) for sample in row['price_fallback'])
         contexts = _effective_history(row['price_contexts'])
         scopes = (turn, session)
         turn_efforts = set()
         speeds = set()
         first_usage = None
-        for values, at, model, tier, effort, has_reasoning in samples:
+        for rid, values, at, model, tier, effort, has_reasoning in samples:
             model, tier, effort = _sample_identity(model, tier, effort, at, contexts, settings)
             turn_efforts.add(effort)
             if model:
@@ -224,6 +251,8 @@ def estimate(tail, state):
             assumed |= not bool(tier)
             tokens = count_tokens(values)
             quote = _quote(tokens, model, tier, at, catalog)
+            if requests is not None and rid is not None:
+                requests.append(_request_detail(rid, at, model, tier, effort, quote.multiplier, quote, fx))
             speeds.add((tier, str(quote.multiplier) if quote.multiplier is not None else None))
             if at is not None and (first_usage is None or at < first_usage):
                 first_usage = at
@@ -232,7 +261,15 @@ def estimate(tail, state):
             for i, count in enumerate(tokens):
                 observed[i] += count
                 accounted[i] += count
-        partial = row['rejected_usage'] or (not canonical and not row['fallback_complete'])
+        unmeasured = row['unmeasured_requests']
+        if requests is not None:
+            for rid, (at, model, tier, effort) in unmeasured.items():
+                model, tier, effort = _sample_identity(model, tier, effort, at, contexts, settings)
+                requests.append(_request_detail(rid, at, model, tier, effort, _speed_multiplier(model, tier, at, catalog), None, fx))
+            requests.sort(key=lambda item: item['at'] if item['at'] is not None else float('inf'))
+            for index, item in enumerate(requests, 1):
+                item['number'] = index
+        partial = row['rejected_usage'] or bool(unmeasured) or (not canonical and not row['fallback_complete'])
         if row['reported_usage'] is not None:
             partial |= tuple(observed) != count_tokens(row['reported_usage'])
         if canonical and row['fallback_observed'] and not covers_tokens(observed, count_tokens(row['fallback'])):
@@ -264,11 +301,21 @@ def estimate(tail, state):
             multiplier = _speed_multiplier(model, tier, as_of, catalog) if tier else None
             speeds.add((tier, str(multiplier) if multiplier is not None else None))
             turn_efforts.add(effort)
-        rounds.append((stamp, dict(id=ident, question=' · '.join(sorted(questions, key=questions.get)),
-                                   active=ident == tail.turn and tail.active,
-                                   amount=amount, categories=detail['categories'], efforts=sorted(turn_efforts),
-                                   premiums=detail['speeds'],
-                                   speeds=sorted(speeds, key=lambda value: (value[0], Decimal(value[1] or 0))))))
+        count = len(canonical) + len(unmeasured)
+        if count:
+            coverage = 'partial' if partial or row['anonymous_requests'] else 'recorded'
+        elif row['fallback_observed'] or row['reported_usage'] is not None or partial:
+            coverage = 'aggregate'
+        else:
+            coverage = 'waiting'
+        entry = dict(id=ident, question=' · '.join(sorted(questions, key=questions.get)),
+                     active=ident == tail.turn and tail.active, request_count=count, request_coverage=coverage,
+                     amount=amount, categories=detail['categories'], efforts=sorted(turn_efforts),
+                     premiums=detail['speeds'],
+                     speeds=sorted(speeds, key=lambda value: (value[0], Decimal(value[1] or 0))))
+        if requests is not None:
+            entry['requests'] = requests
+        rounds.append((stamp, entry))
     if tail and tail.totals is not None:
         session.partial |= tuple(accounted) != count_tokens(tail.totals)
     if tail and tail.request_checkpoint:
@@ -295,7 +342,7 @@ def estimate(tail, state):
         detail.append('用量记录不完整')
     if assumed:
         detail.append('未记速度按标准档')
-    return dict(turn=turn_text, session=session_text, fx_date=fx['date'] if fx else None,
+    return dict(turn=turn_text, turn_id=tail.turn if tail else None, session=session_text, fx_date=fx['date'] if fx else None,
                 note=' · '.join(detail), models=sorted(models), unpriced=session.missing,
                 incomplete=bool(session.partial), assumed_standard=bool(assumed),
                 breakdown=dict(turn=turn_detail, session=session_detail), round_count=number, rounds=ordered_rounds)

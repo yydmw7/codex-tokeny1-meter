@@ -171,6 +171,46 @@ class HUDInteractionTests(unittest.TestCase):
                 self.assert_stable(pill)
                 w.error = None
 
+    def test_current_request_click_during_poll_then_advance_to_next_turn(self):
+        from telemetry import SessionTelemetry
+        from test_costs import state, usage
+        w = self.w
+        w.set_hover_opens_panel(False)
+        w.loading = False
+        w.thread = w.confirmed_thread = w.load_target = 'chat'
+        w.price_catalog.state = state()
+        tail = SessionTelemetry('unused', w.thread)
+        def record(kind, second, **payload):
+            tail.consume(dict(type=kind, timestamp=f'2026-11-27T12:00:{second:02}Z', payload=payload))
+        def click(action):
+            point = self.hit(action)
+            self.mouse(QEvent.MouseButtonPress, point)
+            self.mouse(QEvent.MouseButtonRelease, point)
+            w.repaint()
+        def labels():
+            return [c.text for c in w._cost_detail(w.cost, w.logical_width).round_cells]
+        record('event_msg', 0, type='task_started', turn_id='one')
+        record('turn_context', 1, turn_id='one', model='gpt-a', effort='max', service_tier='priority')
+        record('token_usage_record', 2, turn_id='one', response_id='first', usage=usage())
+        w.accept_tail(tail)
+        w._trigger_action('expand-pill')
+        self.finish_animation()
+        click('cost-turn')
+        with w.read_locks['chat']:
+            click('cost-round-requests-open-one')
+            self.assertIn('正在读取请求明细…', labels())
+        w.sync_performance()
+        w.draw()
+        self.assertIn('gpt-a · 思考 Max · 快速档 ×2', labels())
+        self.assertNotIn('rounds', w.build_status_payload()['estimated_cost_cny'])
+        record('event_msg', 3, type='task_started', turn_id='two')
+        w.q.put(('polled', (w.epoch, tail)))
+        w.pump_queue()
+        self.assertIsNone(w.round_browser.request_turn)
+        self.assertIn('等待记录', labels())
+        click('cost-round-requests-open-two')
+        self.assertIn('等待本轮请求用量落盘。', labels())
+
     def test_dragging_title_previews_drop_and_survives_release_polling_and_restart(self):
         w = self.w
         self.expand()
