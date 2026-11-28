@@ -1,4 +1,4 @@
-# Codex 悬浮 HUD 用量浮窗 v0.17.2
+# Codex 悬浮 HUD 用量浮窗 v0.17.3
 
 Windows 版 Codex 的本地 stdio 用量插件。默认在输入栏显示本轮速度和对话累计 token，单击可查看详情。支持 PySide6 和 Tkinter。
 
@@ -7,6 +7,8 @@ Windows 版 Codex 的本地 stdio 用量插件。默认在输入栏显示本轮�
 ## 人民币费用估算
 
 单击统计条，在「账户额度」下查看本轮和本对话的 token 费用估算。每次请求按其模型和速度档计价。本轮和整段对话均按最近取得的公开费率重新估值，面板标注本次折算所用的汇率日期。订阅实付、购买积分、合同折扣和额外工具费用另计。
+
+逐请求用量按响应 ID 去重，并和轮次、对话累计核对。上下文压缩后，面板保留请求记录中可核实的完整累计。速度档从请求或当时生效的对话设置读取。
 
 常规输入按输入 token 减去缓存命中计数，缓存命中与输出分别按各自单价计费。推理已计入输出。以 ChatGPT 登录时，Codex 缓存写入和长上下文没有额外加价。未记录速度时按 Standard 估算。可识别的 Fast 或 Ultrafast 档按公开 PAYG 倍率和请求时间计价。[OpenAI 企业美元费率](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing) · [Codex 速度档](https://learn.chatgpt.com/docs/pricing)
 
