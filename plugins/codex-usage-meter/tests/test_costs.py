@@ -100,8 +100,64 @@ class EstimationTests(unittest.TestCase):
                                                                 'last_token_usage': self.first}), 5)
         result = estimate(self.tail, state())
         self.assertEqual((result['turn'], result['session']), ('¥14.35', '¥71.75'))
-        self.tail.price_total = usage(3_000_000, 1_500_000, 300_000)
+        self.request('b', 'only-recorded-request', 6, thread_token_usage=usage(3_000_000, 1_500_000, 300_000))
         self.assertIn('部分', estimate(self.tail, state())['session'])
+
+    def test_compaction_echo_and_following_mirror_cannot_reduce_verified_thread_total(self):
+        def legacy(second, total, last):
+            self.record('event_msg', dict(type='token_count', info=dict(total_token_usage=total, last_token_usage=last)), second)
+
+        twice = usage(2_000_000, 1_000_000, 200_000)
+        three = usage(3_000_000, 1_500_000, 300_000)
+        self.request('a', 'r1', 2, thread_token_usage=self.first, turn_token_usage=self.first)
+        legacy(3, self.first, self.first)
+        self.request('a', 'compaction', 4, thread_token_usage=twice, turn_token_usage=twice)
+        legacy(5, self.first, usage(0, 0, 0))
+        self.assertEqual(estimate(self.tail, state())['session'], '¥114.80')
+        self.request('a', 'r3', 6, thread_token_usage=three, turn_token_usage=three)
+        legacy(7, twice, self.first)
+        legacy(8, twice, self.first)
+        self.assertEqual(estimate(self.tail, state())['session'], '¥172.20')
+        self.assertEqual(self.tail.snapshot_source, 'token_usage_record.thread_token_usage')
+        self.assertEqual(self.tail.totals['input_tokens'], three['input_tokens'])
+        # An unmatched advance even on the smaller baseline is independent evidence.
+        legacy(9, usage(2_500_000, 1_250_000, 250_000), usage(500_000, 250_000, 50_000))
+        self.assertEqual(estimate(self.tail, state())['session'], '¥172.20（部分）')
+        # A late itemized record fills the gap, including when replayed twice.
+        total = usage(3_500_000, 1_750_000, 350_000)
+        self.first = usage(500_000, 250_000, 50_000)
+        for _ in range(2):
+            self.request('a', 'late', 9, thread_token_usage=total, turn_token_usage=total)
+        self.assertEqual(estimate(self.tail, state())['session'], '¥200.90')
+
+    def test_missing_request_is_not_hidden_by_a_smaller_later_snapshot(self):
+        self.request('a', 'r2', 2, thread_token_usage=usage(2_000_000, 1_000_000, 200_000))
+        self.record('event_msg', dict(type='token_count', info=dict(total_token_usage=self.first, last_token_usage=self.first)), 3)
+        self.assertEqual(estimate(self.tail, state())['session'], '¥57.40（部分）')
+
+    def test_applied_thread_speed_is_scoped_by_time_model_and_thread(self):
+        def settings(second, model, speed, thread='chat'):
+            self.record('event_msg', dict(type='thread_settings_applied', thread_id=thread,
+                                       thread_settings=dict(model=model, service_tier=speed)), second)
+
+        self.request('a', 'early', 2)
+        settings(4, 'gpt-a', 'priority')
+        self.record('event_msg', dict(type='task_started', turn_id='b'), 5)
+        self.context('b', 'gpt-a', 6)
+        settings(7, 'gpt-a', 'default', 'other-thread')
+        self.request('b', 'fast', 8)
+        result = estimate(self.tail, state())
+        self.assertEqual((result['turn'], result['session']), ('¥114.80', '¥172.20'))
+        self.assertTrue(result['assumed_standard'])  # The earlier request predates the setting.
+        settings(1, 'gpt-a', 'default')  # An older setting discovered in a late mirror.
+        self.assertFalse(estimate(self.tail, state())['assumed_standard'])
+        self.request('b', 'override', 9, service_tier='standard')
+        self.request('b', 'other-model', 10, model='gpt-b')
+        self.assertEqual(estimate(self.tail, state())['turn'], '¥186.55')
+        settings(11, 'gpt-a', 'default')
+        self.request('b', 'standard', 12)
+        self.assertEqual(estimate(self.tail, state())['session'], '¥301.35')
+        self.assertTrue(estimate(self.tail, state())['assumed_standard'])  # No speed for GPT B.
 
     def test_unpriced_no_logs_no_fx_and_observed_zero_are_distinct(self):
         self.assertEqual(estimate(self.tail, state())['turn'], '—')

@@ -1,5 +1,7 @@
 """Estimate the value of recorded Codex tokens at the current public USD rate card."""
+from bisect import bisect_right
 from decimal import Decimal, ROUND_HALF_UP
+from operator import itemgetter
 
 from pricing import model_key
 
@@ -20,6 +22,27 @@ def price_identity(payload):
 
 def count_tokens(values):
     return tuple(values[key] for key in TOKEN_FIELDS)
+
+
+def covers_tokens(counted, reported):
+    inp, cached, output = counted
+    other_inp, other_cached, other_output = reported
+    return cached >= other_cached and inp - cached >= other_inp - other_cached and output >= other_output
+
+
+def _context_at(history, at):
+    index = bisect_right(history, at or 0, key=itemgetter(0))
+    return history[index - 1] if index else None
+
+
+def _sample_identity(model, tier, at, turn_contexts, thread_settings):
+    turn = _context_at(turn_contexts, at)
+    setting = _context_at(thread_settings, at)
+    # Requests override settings. Effective thread settings can arrive before a turn starts.
+    contexts = sorted((ctx for ctx in (turn, setting) if ctx), key=itemgetter(0), reverse=True)
+    model = model or next((m for _, m, _ in contexts if m), '')
+    tier = tier or next((t for _, m, t in contexts if t and (not m or m == model)), '')
+    return model, tier
 
 
 def price_sample(tokens, model, tier, at, catalog):
@@ -73,10 +96,7 @@ def estimate(tail, state):
             samples = iter(row['price_fallback'])
         contexts = row['price_contexts']
         for values, at, model, tier in samples:
-            # Select only a context from this turn and at/before this request.
-            context = next((ctx for ctx in reversed(contexts) if ctx[0] <= (at or 0)), None)
-            if context:
-                model, tier = model or context[1], tier or context[2]
+            model, tier = _sample_identity(model, tier, at, contexts, tail.price_settings)
             if model:
                 models.add(model)
             assumed |= not bool(tier)
@@ -93,7 +113,7 @@ def estimate(tail, state):
         partial = row['rejected_usage'] or (not canonical and not row['fallback_complete'])
         if row['reported_usage'] is not None:
             partial |= tuple(observed) != count_tokens(row['reported_usage'])
-        if canonical and row['fallback_observed'] and any(row['fallback'][k] > observed[i] for i,k in enumerate(TOKEN_FIELDS)):
+        if canonical and row['fallback_observed'] and not covers_tokens(observed, count_tokens(row['fallback'])):
             partial = True
         if ident == tail.turn:
             turn_text = _amount(turn_usd, known, unknown, partial, fx, known or unknown or partial)
@@ -101,8 +121,10 @@ def estimate(tail, state):
         missing += unknown
         incomplete |= partial
         total_usd += turn_usd
-    if tail and tail.price_total is not None:
-        incomplete |= tuple(accounted) != count_tokens(tail.price_total)
+    if tail and tail.totals is not None:
+        incomplete |= tuple(accounted) != count_tokens(tail.totals)
+    if tail and tail.request_checkpoint:
+        incomplete |= not covers_tokens(accounted, count_tokens(tail.request_checkpoint.total))
     session_text = _amount(total_usd, priced, missing, incomplete, fx, priced or missing or incomplete)
     detail = []
     if failed:

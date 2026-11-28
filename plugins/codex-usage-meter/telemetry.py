@@ -4,6 +4,7 @@ Design references (independent implementation): CodexBar turn-performance record
 ccusage advancing-snapshot deduplication, Codex Token Overlay latest-snapshot view.
 """
 from datetime import datetime, timezone
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -38,6 +39,13 @@ def usage(raw):
 def zero():return dict.fromkeys(FIELDS,0)
 
 
+@dataclass(frozen=True)
+class RequestCheckpoint:
+    at: float
+    total: dict
+    usage: dict
+
+
 class SessionTelemetry:
     def __init__(self,path,session):
         self.path=Path(path) if not isinstance(path,(list,tuple)) else Path(path[0])
@@ -55,7 +63,9 @@ class SessionTelemetry:
         self.price_revision = 0
         self.price_models = set()
         self.model_at = None
-        self.price_total = self.price_total_at = None
+        self.price_settings = []
+        self.request_checkpoint = None
+        self.native_change_at = self.previous_native_change_at = self.native_change_usage = None
 
     def _turn(self,ident):
         return self.turns.setdefault(ident,{'start':None,'end':None,'duration_ms':None,'failed':False,
@@ -70,7 +80,7 @@ class SessionTelemetry:
         self.price_revision += 1
         if row['complete']:self.recent_revision+=1
 
-    def _price_context(self, ident, p, at):
+    def _price_context(self, ident, p, at, *, thread_wide=False):
         model, tier = price_identity(p)
         if not model and not tier:
             return
@@ -78,19 +88,42 @@ class SessionTelemetry:
             self.price_models.add(model)
             if self.model_at is None or (at or 0) >= self.model_at:
                 self.model, self.model_at = model, at or 0
-        if ident:
-            row = self._turn(ident)
+        if thread_wide or ident:
+            contexts = self.price_settings if thread_wide else self._turn(ident)['price_contexts']
             context = (at or 0, model, tier)
-            if context not in row['price_contexts']:
-                row['price_contexts'].append(context)
-                row['price_contexts'].sort(key=lambda item: item[0])
+            if context not in contexts:
+                contexts.append(context)
+                contexts.sort(key=lambda item: item[0])
                 self.price_revision += 1
 
-    def _price_thread_total(self, total, at):
-        if total is not None and (self.price_total_at is None or (at or 0) >= self.price_total_at):
-            if self.price_total != total:
-                self.price_revision += 1
-            self.price_total, self.price_total_at = total, at or 0
+    def _record_native_total(self, total, at):
+        if self.native_at is not None and at < self.native_at:
+            return
+        if self.latest_native != total:
+            self.previous_native_change_at = self.native_change_at
+            self.native_change_at = at
+            self.native_change_usage = ({k: total[k] - self.latest_native[k] for k in FIELDS}
+                                        if self.latest_native is not None else None)
+        self.latest_native, self.native_at = total, at
+        self._select_thread_total()
+
+    def _select_thread_total(self):
+        request = self.request_checkpoint
+        total, at, source = self.latest_native, self.native_at, 'token_count.total_token_usage'
+        if request:
+            # After compaction a token_count can echo a request on a smaller baseline.
+            # A further, unmatched advance is independent evidence of additional usage.
+            use_request = total is None or request.at > at or request.total == total
+            if not use_request and usage({k: request.total[k] - total[k] for k in FIELDS}) is not None:
+                paired = (self.previous_native_change_at is not None
+                          and self.previous_native_change_at <= request.at
+                          and self.native_change_usage == request.usage)
+                use_request = self.native_change_at <= request.at or paired
+            if use_request:
+                total, at, source = request.total, request.at, 'token_usage_record.thread_token_usage'
+        if self.totals != total:
+            self.price_revision += 1
+        self.totals, self.snapshot_at, self.snapshot_source = total, at, source
 
     def _rebuild(self):
         replacement=SessionTelemetry(self.paths,self.session)
@@ -190,6 +223,11 @@ class SessionTelemetry:
             return
         if typ=='event_msg':
             kind=p.get('type');ident=p.get('turn_id') or context_turn or self.turn or 'unknown'
+            if kind == 'thread_settings_applied':
+                settings = p.get('thread_settings')
+                if isinstance(settings, dict) and at is not None:
+                    self._price_context(None, settings, at, thread_wide=True)
+                return
             if kind == 'model_reroute' and p.get('to_model'):
                 self._price_context(ident, dict(p, model=p['to_model']), at)
                 return
@@ -219,10 +257,7 @@ class SessionTelemetry:
                 self.rate_limits=p['rate_limits'];self.rate_limits_at=at
             info=p.get('info') or {};total=usage(info.get('total_token_usage'));last=usage(info.get('last_token_usage'))
             if total is None:return
-            self._price_thread_total(total, at)
-            if at is not None and (self.native_at is None or at>=self.native_at):
-                self.latest_native=total;self.native_at=at
-                self.totals=total;self.snapshot_at=at;self.snapshot_source='token_count.total_token_usage'
+            self._record_native_total(total, at or 0)
             # Older mirrors cannot advance a counter. Adjacent equal counters charge zero.
             previous=self.previous_native
             if previous and (at is None or (previous['at'] is not None and at<previous['at'])):return
@@ -280,9 +315,12 @@ class SessionTelemetry:
             if row['reported_usage']!=reported:self._touch(row)
             row['reported_usage']=reported;row['reported_at']=at or 0
         total=usage(p.get('thread_token_usage'))
-        self._price_thread_total(total, at)
-        if self.latest_native is None and total is not None:
-            self.totals=total;self.snapshot_at=at;self.snapshot_source='token_usage_record.thread_token_usage'
+        if total is not None and (self.request_checkpoint is None or (at or 0) >= self.request_checkpoint.at):
+            checkpoint = RequestCheckpoint(at or 0, total, values)
+            if checkpoint != self.request_checkpoint:
+                self.request_checkpoint = checkpoint
+                self.price_revision += 1
+                self._select_thread_total()
 
     def performance(self,now=None):
         explicit_now=now
