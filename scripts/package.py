@@ -1,4 +1,5 @@
 """Build a portable ZIP and atomically select a clean local marketplace snapshot."""
+import argparse
 import ast
 import json
 from pathlib import Path
@@ -27,8 +28,11 @@ def declared_version(source):
     raise ValueError("Missing VERSION in meter.py")
 
 
-def package():
-    commit = git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+def package(revision=None):
+    if revision is None and git("status", "--porcelain", "--untracked-files=all", "--",
+                                MANIFEST.as_posix(), PLUGIN.as_posix()).strip():
+        raise SystemExit("Plugin sources differ from HEAD. Commit the intended changes or pass --revision <release commit>.")
+    commit = git("rev-parse", "--verify", "--end-of-options", f"{revision or 'HEAD'}^{{commit}}").decode("ascii").strip()
     DIST.mkdir(exist_ok=True)
     marketplace = DIST / "marketplace"
     release = marketplace / "releases" / commit
@@ -73,4 +77,6 @@ def package():
 
 
 if __name__ == "__main__":
-    package()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", help="package the named commit even when the working tree has changes")
+    package(parser.parse_args().revision)

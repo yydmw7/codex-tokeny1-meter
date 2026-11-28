@@ -45,7 +45,7 @@ python -m unittest discover -s plugins/codex-usage-meter/tests -q
 python scripts/package.py
 ```
 
-打包以当前 Git 提交为输入。先提交要发布的变更，再运行打包命令。脚本核对两份插件清单与运行时的版本，导出可独立安装的 ZIP，最后更新本机安装来源 `dist/marketplace`。GitHub Actions 会在 Windows 上运行单元测试和打包检查。
+打包以当前 Git 提交为输入。插件目录有待提交变更时，脚本会在更新本机市场前提示。要打包已提交的发行分支，可运行 `python scripts/package.py --revision 分支名`。脚本核对两份插件清单与运行时的版本，导出可独立安装的 ZIP，最后更新本机安装来源 `dist/marketplace`。GitHub Actions 会在 Windows 上运行单元测试和打包检查。
 
 在有桌面会话和微软雅黑字体的 Windows 上，可运行额外的界面验证。脚本使用独立浮窗和示例数据，生成 `dist/ui-preview.png`。
 

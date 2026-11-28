@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from lifecycle import LifecyclePolicy,Runner
+from lifecycle import LifecyclePolicy,Runner,install
 
 class PolicyTests(unittest.TestCase):
     def test_crashed_widget_recovers_with_backoff(self):
@@ -36,6 +36,20 @@ class PolicyTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name=='nt','Windows native child job')
 class NativeProcessTests(unittest.TestCase):
+    def test_failed_task_registration_keeps_serving_config_and_watcher(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder)
+            previous = '{"version":"previous"}'
+            (target/'config.json').write_text(previous, encoding='utf-8')
+            denied = subprocess.CompletedProcess([], 1, b'', b'access denied')
+            with patch('lifecycle.runtime_dir', return_value=target), patch('lifecycle.subprocess.run', return_value=denied), patch('lifecycle.stop_watcher') as stop:
+                with self.assertRaisesRegex(RuntimeError, 'access denied'):
+                    install(root)
+            stop.assert_not_called()
+            self.assertEqual((target/'config.json').read_text(encoding='utf-8'), previous)
+            self.assertFalse((target/'stop.request').exists())
+
     def test_real_widget_tree_stops_and_starts_again_without_closing_codex(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);marker=root/'started.json'
