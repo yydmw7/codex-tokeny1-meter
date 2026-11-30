@@ -1,60 +1,54 @@
 # Codex TokenY1 统计浮窗
 
-适用于 Windows 版 Codex 的本地用量统计插件。在跟随当前对话的浮窗中查看本轮输出速度、近两轮加权均速、对话累计 token 和最近的账户额度快照。
+适用于 Windows 版 Codex 的本地用量统计插件。默认在输入栏显示本轮输出速度和对话累计 token。单击可展开详情，查看缓存命中、账户额度快照和人民币费用估算。
 
-![使用示例数据展示的完整、极简和折叠三种布局](docs/preview.png)
+[下载 v0.20.0 安装 ZIP](https://github.com/yydmw7/codex-tokeny1-meter/releases/download/v0.20.0/codex-tokeny1-meter-v0.20.0.zip) · [发行说明](https://github.com/yydmw7/codex-tokeny1-meter/releases/tag/v0.20.0)
 
-## 安装
+## 从 ZIP 安装
 
-需要 Windows、带 Tkinter 的 Python 3.10 或更高版本，以及支持 `codex plugin` 的 Codex CLI。在 PowerShell 中克隆仓库、生成本地插件市场并安装插件。
+需要 Windows、Python 3.10 或更高版本，以及支持 `codex plugin` 的 Codex CLI。可选安装 `PySide6-Essentials` 启用 Qt HUD 和 Windows 11 磨砂效果。也可使用随 Python 安装的 Tkinter 渲染浮窗。
 
 ```powershell
-git clone https://github.com/yydmw7/codex-tokeny1-meter.git
-cd codex-tokeny1-meter
-python scripts/package.py
-codex plugin marketplace add (Resolve-Path .\dist\marketplace).Path
+python -m pip install PySide6-Essentials
+```
+
+下载并解压上方安装 ZIP。升级时，如果已注册的同名市场指向旧解压目录，先运行 `codex plugin marketplace remove codex-usage-local`，再从新目录安装。在解压目录中打开 PowerShell，确认该目录包含 `.agents/plugins/marketplace.json` 和 `plugins/`，然后运行以下命令。
+
+```powershell
+codex plugin marketplace add (Get-Location).Path
 $plugin = codex plugin add codex-usage-meter@codex-usage-local --json | ConvertFrom-Json
 ```
 
-如需让浮窗随 Codex 自动启动和退出，可注册当前用户的登录任务。
+如需让浮窗随 Codex 自动启动和退出，可在安装完成后注册当前用户的登录任务。
 
 ```powershell
 python (Join-Path $plugin.installedPath 'lifecycle.py') install
 ```
 
-打包还会生成 `dist/codex-tokeny1-meter-v<版本>.zip`。在另一台机器上安装时，可先解压该 ZIP，再用解压目录作为 `codex plugin marketplace add` 的路径。用 `codex plugin list --marketplace codex-usage-local` 查看已安装的版本和启用状态。
+也可以直接双击解压目录中 `plugins/codex-usage-meter/打开对话浮窗.vbs` 启动浮窗。用 `codex plugin list --marketplace codex-usage-local` 查看已安装的版本和启用状态。
 
 ## 使用
 
-将鼠标移到浮窗上即可显示控制按钮。**T** 切换主题，**M** 切换极简模式，**P** 锁定位置。解锁后可拖动文字或拖动条，拖动角上的手柄可调整大小。数据读取异常时，右键文字，选择「重新读取当前对话数据」。
+- **输入栏统计条**会随可用空间显示速度和累计用量，空间较窄时仅显示速度。单击展开详情，也可在右键菜单中启用悬停展开，或切换为独立悬浮胶囊。
+- **用量与速度**按当前对话显示本轮输出、近两轮加权均速、累计 token、缓存命中和推理占比。速度计算包含工具调用和等待，运行中显示带 `~` 的估算值，轮次结束后按日志校准。
+- **额度与费用**在「账户额度」区域展示最近的额度快照及采集时间。在「本轮」或「本对话」中查看人民币费用估算。「本对话 → 按轮次查看」可回看各轮明细，「按请求查看」可展开单次请求的模型、思考档位、速度倍率和三类 token 费用。估算采用公开费率和欧洲央行参考汇率。
 
-速度以输出 token 除以整轮耗时计算，包含工具调用和等待。运行中的估算带有 `~`，轮次结束后按日志记录的正式耗时校准。账户额度显示最近的本地快照。更多操作、统计口径和数据有效期见[浮窗手册](plugins/codex-usage-meter/README.md)。
+用量计算在本机完成。插件通过 stdio 和 Windows 命名管道工作，不监听 TCP/UDP 端口。后台联网读取公开费率、速度倍率和汇率。更多操作与统计口径见[浮窗手册](plugins/codex-usage-meter/README.md)。
 
-插件从本机结构化日志读取用量，通过 stdio 和 Windows 命名管道通信。运行时监听的 TCP/UDP 端口数为零。
+<img src="docs/preview-v0.20.0.png" width="360" alt="v0.20.0 统计面板和逐请求费用明细，使用示例数据">
 
-## 开发与验证
-
-| 路径 | 用途 |
-| --- | --- |
-| `plugins/codex-usage-meter/` | 浮窗、统计逻辑、MCP 入口、启动脚本和插件清单 |
-| `plugins/codex-usage-meter/tests/` | 测试数据与回归用例 |
-| `.agents/plugins/marketplace.json` | Codex 插件市场清单 |
-| `scripts/` | 打包和 Windows 界面验证脚本 |
-| `dist/` | 本地生成的 ZIP、插件市场和界面预览 |
+## 从源码构建与验证
 
 ```powershell
+git clone https://github.com/yydmw7/codex-tokeny1-meter.git
+cd codex-tokeny1-meter
 python -m unittest discover -s plugins/codex-usage-meter/tests -q
 python scripts/package.py
 ```
 
-打包从当前 Git 提交导出文件，并核对插件清单和运行时版本。GitHub Actions 在 Windows 上运行单元测试和打包检查。
+打包以当前 Git 提交为输入。可用 `python scripts/package.py --revision <提交或标签>` 指定版本。脚本校验运行时与插件清单的版本，在 `dist/` 生成安装 ZIP，并更新 `dist/marketplace`。将安装命令中的市场路径替换为 `(Resolve-Path .\dist\marketplace).Path` 即可从本地构建安装。GitHub Actions 在 Windows 上运行单元测试和打包检查。
 
-在有图形桌面和微软雅黑字体的 Windows 上，可以用示例数据生成界面预览 `dist/ui-preview.png`。
-
-```powershell
-python -m pip install "Pillow>=12.1"
-python scripts/verify_ui.py
-```
+在有桌面会话和微软雅黑字体的 Windows 上，可以安装 `PySide6-Essentials` 和 `Pillow` 后运行 `python scripts/verify_ui.py`，用示例数据生成 `dist/ui-preview.png`。
 
 ## 反馈与贡献
 

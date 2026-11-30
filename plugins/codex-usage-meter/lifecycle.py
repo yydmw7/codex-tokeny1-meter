@@ -207,25 +207,35 @@ def restore_run_entry(target):
 def install(root=None):
     if os.name!='nt':raise RuntimeError('Automatic desktop lifecycle requires Windows')
     target=runtime_dir();target.mkdir(parents=True,exist_ok=True);target=target.resolve()
-    stop_watcher(target)
     root=Path(root or Path(__file__).parent).resolve();python=Path(sys.executable)
     if python.with_name('pythonw.exe').exists():python=python.with_name('pythonw.exe')
     python=python.resolve()
     launcher=target/'lifecycle.py'
     if launcher.resolve()!=Path(__file__).resolve():shutil.copy2(__file__,launcher)
-    startup=target/'startup.py';shutil.copy2(root/startup.name,startup)
+    startup=target/'startup.py'
+    if (root/startup.name).resolve()!=startup.resolve():shutil.copy2(root/startup.name,startup)
     task_script=target/'register-startup-task.ps1'
     if (root/task_script.name).resolve()!=task_script.resolve():shutil.copy2(root/task_script.name,task_script)
     version=json.loads((root/'.codex-plugin/plugin.json').read_text(encoding='utf-8'))['version']
     config=dict(plugin_root=str(root),pythonw=str(python),data=str(target/'data'),version=version,autostart='scheduled_task',
                 codex_home=str(Path(os.environ.get('CODEX_HOME',str(Path.home()/'.codex'))).resolve()))
-    path=target/'config.json';path.write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding='utf-8')
+    path=target/'config.json'
     result=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-File',str(task_script),'-Python',str(python),
                           '-Launcher',str(startup),'-Config',str(path),'-Backup',str(target/'task-backup.xml')],
                           capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=20)
     if result.returncode:raise RuntimeError('Could not register the user lifecycle task: '+result.stderr.decode(errors='replace')[-1200:])
     restore_run_entry(target)
-    if (target/'stop.request').exists():(target/'stop.request').unlink()
+    # Keep the serving version and its config live until the task is usable.
+    pending=target/f'config-{os.getpid()}.tmp'
+    try:
+        pending.write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding='utf-8')
+        try:
+            stop_watcher(target)
+            pending.replace(path)
+        finally:
+            (target/'stop.request').unlink(missing_ok=True)
+    finally:
+        pending.unlink(missing_ok=True)
     # Task Scheduler owns this process, so closing Codex cannot terminate the launcher.
     launch_at=time.time()
     subprocess.run(['schtasks.exe','/Run','/TN',RUN_NAME],check=True,capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=10)

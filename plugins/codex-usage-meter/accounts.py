@@ -38,13 +38,18 @@ def windows(raw):
         result.append(dict(name=key,used_percent=used,remaining_percent=100-used,window_minutes=minutes,resets_at=reset))
     return result
 
-def snapshot(raw,at,not_before,now):
+def snapshot(raw,at,not_before,now,*,allow_last_observation=False):
     if not isinstance(raw,dict) or at is None or at<not_before or at>now+5:return None
     parsed=windows(raw)
     if not parsed:return None
     # A reset time is a freshness boundary, not proof the quota has refilled.
-    if any(isinstance(w['resets_at'],(int,float)) and w['resets_at']<=now for w in parsed):return None
-    if now-at>600:return None
+    if allow_last_observation:
+        # A dated reading remains useful until that particular window resets.
+        parsed = [w for w in parsed if (math.isfinite(w['resets_at']) and w['resets_at'] > now
+                  if type(w['resets_at']) in (float, int) else now-at <= 600)]
+        if not parsed:return None
+    elif now-at>600 or any(isinstance(w['resets_at'],(int,float)) and w['resets_at']<=now for w in parsed):
+        return None
     return dict(observed_at=datetime.fromtimestamp(at,timezone.utc).isoformat(),source='local_session_rate_limit_snapshot',
                 live=False,limits=[dict(bucket=raw.get('limit_id') or 'codex',plan=raw.get('plan_type'),windows=parsed)],usage=None,errors={})
 

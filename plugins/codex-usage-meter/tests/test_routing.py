@@ -50,6 +50,22 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(resolve_thread(dict(headers=['sample topic'],ipc_conflicts=[A]),sessions,dict(connected=True,ids=[A]))[0])
     def test_unique_header_works_without_ipc(self):
         self.assertEqual(resolve_thread(dict(headers=['甲']),[dict(id=A,name='甲')],dict(connected=False,ids=[]))[0],A)
+    def test_current_document_title_outranks_a_renamed_chats_alias_and_content(self):
+        sessions = [dict(id=A, name='原对话', aliases=['最初标题']),
+                    dict(id=B, name='改名后的对话', aliases=['原对话'])]
+        frame = dict(document_title='原对话', headers=['改名后的对话', '原对话'])
+        self.assertEqual(resolve_thread(frame, sessions, dict(connected=True, ids=[B]))[0], A)
+        self.assertEqual(resolve_thread(dict(headers=['原对话']), sessions, {})[0], A)
+        self.assertEqual(resolve_thread(dict(document_title='最初标题'), sessions, {})[0], A)
+        self.assertEqual(resolve_thread(dict(document_title='ChatGPT', headers=['改名后的对话']), sessions, {})[0], B)
+        frame['document_title'] = '尚未入库的新对话'
+        self.assertIsNone(resolve_thread(frame, sessions, dict(connected=True, ids=[A]))[0])
+
+    def test_duplicate_current_document_titles_still_require_independent_evidence(self):
+        sessions = [dict(id=A, name='同名'), dict(id=B, name='同名')]
+        frame = dict(document_title='同名', headers=['其他文字'])
+        self.assertIsNone(resolve_thread(frame, sessions, {})[0])
+        self.assertEqual(resolve_thread(frame, sessions, dict(connected=True, ids=[B]))[0], B)
     def test_single_ipc_thread_needs_no_visible_prompt(self):
         self.r.consume(event());self.assertEqual(resolve_thread({},[],self.r.snapshot())[0],A)
     def test_unknown_header_never_shows_old_ipc_thread(self):
@@ -61,6 +77,14 @@ class RoutingTests(unittest.TestCase):
     def test_unknown_broadcasts_and_bad_ids_ignored(self):
         self.r.consume(event('chatgpt:hello'));self.r.consume(dict(type='broadcast',method='other',params={}))
         self.assertEqual(self.r.snapshot()['ids'],[])
+
+    def test_repeated_disconnect_does_not_publish_a_new_route(self):
+        self.assertTrue(self.r.reset(False))
+        offline = self.r.snapshot()
+        for _ in range(4):
+            self.assertFalse(self.r.reset(False))
+            self.assertEqual(self.r.snapshot(), offline)
+        self.assertTrue(self.r.reset(True))
     def test_target_region_matches_reference_at_native_resolution(self):
         x,y=dock_position(dict(x=0,y=0,width=2560,height=1440,work=[0,0,2560,1400]),344,448)
         self.assertGreaterEqual(x,2175);self.assertLessEqual(x+344,2535)

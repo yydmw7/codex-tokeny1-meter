@@ -1,10 +1,12 @@
 """Build a portable ZIP and atomically select a clean local marketplace snapshot."""
+import argparse
 import ast
 import json
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import zipfile
 
 
@@ -27,8 +29,29 @@ def declared_version(source):
     raise ValueError("Missing VERSION in meter.py")
 
 
-def package():
-    commit = git("rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+def publish_snapshot(snapshot, release):
+    for attempt in range(7):
+        try:
+            snapshot.rename(release)
+            return
+        except FileExistsError:
+            if release.is_dir():
+                return  # Concurrent builds of a commit have identical contents.
+            raise
+        except PermissionError as error:
+            if release.is_dir():
+                return
+            # On Windows a freshly extracted file can briefly block its parent's rename.
+            if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 6:
+                raise
+            time.sleep(.1 * 2**attempt)
+
+
+def package(revision=None):
+    if revision is None and git("status", "--porcelain", "--untracked-files=all", "--",
+                                MANIFEST.as_posix(), PLUGIN.as_posix()).strip():
+        raise SystemExit("Plugin sources differ from HEAD. Commit the intended changes or pass --revision <release commit>.")
+    commit = git("rev-parse", "--verify", "--end-of-options", f"{revision or 'HEAD'}^{{commit}}").decode("ascii").strip()
     DIST.mkdir(exist_ok=True)
     marketplace = DIST / "marketplace"
     release = marketplace / "releases" / commit
@@ -56,10 +79,7 @@ def package():
         # The running installation can keep reading the previous release during a build.
         release.parent.mkdir(parents=True, exist_ok=True)
         if not release.exists():
-            try:
-                unpacked.rename(release)
-            except FileExistsError:
-                pass  # Another build of the same commit completed first.
+            publish_snapshot(unpacked, release)
         destination = DIST / f"codex-tokeny1-meter-v{version}.zip"
         archive.replace(destination)
         entry["source"]["path"] = "./" + (release / PLUGIN).relative_to(marketplace).as_posix()
@@ -73,4 +93,6 @@ def package():
 
 
 if __name__ == "__main__":
-    package()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", help="package the named commit even when the working tree has changes")
+    package(parser.parse_args().revision)

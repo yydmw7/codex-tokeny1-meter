@@ -11,6 +11,15 @@ from meter import read_official
 
 RAW=dict(limit_id='codex',primary=dict(used_percent=20,window_minutes=300,resets_at=10000),secondary=dict(used_percent=30,window_minutes=10080,resets_at=20000))
 class AccountTests(unittest.TestCase):
+    def test_detail_panel_can_show_a_dated_reading_only_for_unexpired_windows_of_this_login(self):
+        recent = snapshot(RAW, 9999, 0, 10001, allow_last_observation=True)
+        self.assertEqual([w['window_minutes'] for w in recent['limits'][0]['windows']], [10080])
+        older = snapshot(RAW, 9999, 0, 11000, allow_last_observation=True)
+        self.assertEqual(older['observed_at'], recent['observed_at'])
+        self.assertIsNone(snapshot(RAW, 9999, 0, 20000, allow_last_observation=True))
+        self.assertIsNone(snapshot(RAW, 9999, 10000, 11000, allow_last_observation=True))
+        undated = dict(primary=dict(used_percent=20, window_minutes=300))
+        self.assertIsNone(snapshot(undated, 1000, 0, 2000, allow_last_observation=True))
     def test_credential_change_invalidation_without_reading_auth_contents(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'auth.json';p.write_text('fake A');b=AccountBoundary(d)

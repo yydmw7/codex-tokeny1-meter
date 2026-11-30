@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
-VERSION = "0.14.0"
+VERSION = "0.20.0"
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 UTC = timezone.utc
@@ -339,7 +339,7 @@ TOOLS = [
     {"name": "usage_summary", "description": "按日期、模型、项目查询本机 Codex token 统计，含缓存命中率、趋势和会话排行。默认最近30天，UTC+8。", "inputSchema": {"type": "object", "properties": {"start": {"type": "string", "description": "YYYY-MM-DD"}, "end": {"type": "string", "description": "YYYY-MM-DD"}, "offset": {"type": "integer", "description": "UTC偏移分钟，默认480"}, "model": {"type": "string"}, "project": {"type": "string"}}, "additionalProperties": False}},
     {"name": "refresh_local_usage", "description": "增量读取本地 Codex 日志，刷新统计索引。只读原始日志，不读取聊天正文或认证文件。", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "account_usage", "description": "只读当前登录状态之后的本机额度快照，非实时账户总量。无有效快照则未知；不启动 app-server、登录或网络服务。", "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "open_conversation_meter", "description": "打开透明像素反色浮条，默认停靠 Codex 右下侧并自动跟随当前对话；切换时保留窗口和加载动画。显示结构化日志计数、端到端吞吐和账户额度。传入真实当前 ID 作为初始对话。", "inputSchema": {"type": "object", "properties": {"thread_id": {"type": "string", "description": "当前对话的 CODEX_THREAD_ID，不得按文件更新时间猜测"}}, "required": ["thread_id"], "additionalProperties": False}},
+    {"name": "open_conversation_meter", "description": "打开或复用用量浮窗，传入当前对话 ID 后自动跟随 Codex。浮窗显示本轮速度、对话累计用量和本地额度快照。", "inputSchema": {"type": "object", "properties": {"thread_id": {"type": "string", "description": "当前对话的 CODEX_THREAD_ID，不得按文件更新时间猜测"}}, "required": ["thread_id"], "additionalProperties": False}},
 ]
 for _tool in TOOLS:
     _tool["annotations"] = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True,
@@ -356,10 +356,17 @@ def open_widget(thread_id, home=None, data=None):
     args=[str(python),str(ROOT/'widget.py'),'--thread',thread_id]
     if home:args.extend(['--home',str(home)])
     if data:args.extend(['--data',str(data)])
-    child=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                           creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),cwd=ROOT)
-    return {'status':'launched','pid':child.pid,'thread_id':thread_id,
-            'note':'已请求启动透明反色浮窗，自动跟随当前 Codex 对话并停靠右下角。切换时保留窗口并显示加载动画；纯生成速度没有可靠数据时保持未知。'}
+    def start():
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0), cwd=ROOT)
+
+    if os.name == 'nt':
+        from widget_control import WidgetRequests
+        pid, launched = WidgetRequests(Path(home or default_home()).resolve()).send(thread_id, start)
+    else:
+        pid, launched = start().pid, True
+    return {'status':'launched' if launched else 'reused','pid':pid,'thread_id':thread_id,
+            'note':'浮窗已接收初始对话，切回 Codex 后自动跟随当前页面。'}
 
 
 def re_full_id(value):
@@ -411,7 +418,7 @@ def mcp(meter):
                     else:
                         raise ValueError("未知工具")
                     result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
-                except (ValueError, TypeError, sqlite3.Error) as exc:
+                except (ValueError, TypeError, OSError, RuntimeError, sqlite3.Error) as exc:
                     result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
             else:
                 print(json.dumps({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found"}}), flush=True)
