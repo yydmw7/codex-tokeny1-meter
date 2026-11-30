@@ -2,7 +2,7 @@
 
 适用于 Windows 版 Codex 的本地用量统计插件。默认在输入栏显示本轮输出速度和对话累计 token。单击可展开详情，查看缓存命中、账户额度快照和人民币费用估算。
 
-[下载 v0.20.0 安装 ZIP](https://github.com/yydmw7/codex-tokeny1-meter/releases/download/v0.20.0/codex-tokeny1-meter-v0.20.0.zip) · [发行说明](https://github.com/yydmw7/codex-tokeny1-meter/releases/tag/v0.20.0)
+[下载最新版安装 ZIP](https://github.com/yydmw7/codex-tokeny1-meter/releases/latest) · [查看全部发行版本](https://github.com/yydmw7/codex-tokeny1-meter/releases)
 
 ## 从 ZIP 安装
 
@@ -12,7 +12,7 @@
 python -m pip install PySide6-Essentials
 ```
 
-下载并解压上方安装 ZIP。升级时，如果已注册的同名市场指向旧解压目录，先运行 `codex plugin marketplace remove codex-usage-local`，再从新目录安装。在解压目录中打开 PowerShell，确认该目录包含 `.agents/plugins/marketplace.json` 和 `plugins/`，然后运行以下命令。
+在最新发行页的 **Assets** 中下载并解压 `codex-tokeny1-meter-v<版本>.zip`。升级时，如果已注册的同名市场指向旧解压目录，先运行 `codex plugin marketplace remove codex-usage-local`，再从新目录安装。在解压目录中打开 PowerShell，确认该目录包含 `.agents/plugins/marketplace.json` 和 `plugins/`，然后运行以下命令。
 
 ```powershell
 codex plugin marketplace add (Get-Location).Path
@@ -49,6 +49,18 @@ python scripts/package.py
 打包以当前 Git 提交为输入。可用 `python scripts/package.py --revision <提交或标签>` 指定版本。脚本校验运行时与插件清单的版本，在 `dist/` 生成安装 ZIP，并更新 `dist/marketplace`。将安装命令中的市场路径替换为 `(Resolve-Path .\dist\marketplace).Path` 即可从本地构建安装。GitHub Actions 在 Windows 上运行单元测试和打包检查。
 
 在有桌面会话和微软雅黑字体的 Windows 上，可以安装 `PySide6-Essentials` 和 `Pillow` 后运行 `python scripts/verify_ui.py`，用示例数据生成 `dist/ui-preview.png`。
+
+## 发布新版本
+
+在要发布的提交中更新 `plugins/codex-usage-meter/meter.py` 和同目录下 `plugin.json`、`.codex-plugin/plugin.json` 的版本。推送与这三个版本号一致的标签即可发版。
+
+```powershell
+$version = 'X.Y.Z' # 替换为本次发布的版本
+git tag -a "v$version" -m "Release v$version"
+git push origin "v$version"
+```
+
+GitHub Actions 会检出标签对应的提交，在 Windows 上运行测试。通过后才打包、校验 ZIP，并将安装包发布到 Releases。带后缀的版本标签（如 `vX.Y.Z-rc.1`）发布为预发行版。也可在 Actions 手动运行 **Windows checks and release**，预检测试和打包并下载 ZIP 工件。
 
 ## 反馈与贡献
 
