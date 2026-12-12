@@ -1,8 +1,16 @@
 # Codex TokenY1 统计浮窗
 
-适用于 Windows 版 Codex 的本地用量统计插件。默认在输入栏显示本轮输出速度和对话累计 token。单击可展开详情，查看缓存命中、账户额度快照和人民币费用估算。
+在 Windows 版 Codex 输入栏查看本轮输出速度和对话累计 token。单击统计条，可查看模型、思考档位、缓存命中率和账户额度快照，还能逐笔核对请求的人民币费用估算。
 
 [下载最新版安装 ZIP](https://github.com/yydmw7/codex-tokeny1-meter/releases/latest) · [查看全部发行版本](https://github.com/yydmw7/codex-tokeny1-meter/releases)
+
+## v0.21.0 更新
+
+- **GPT-6.3 Astra** 的模型名和思考档位显示在详情顶部。快速档单独标注，长名称会在 Qt 面板中换行。
+- **同一轮切换模型**时，汇总报表优先按每笔请求记录的模型归类。单次改用其他模型不会改变后续请求的归属。
+- **按模型查询**时，`usage_summary` 同时接受 `GPT-6.3 Astra` 和 `gpt-6.3-astra`。升级后首次查询会重建本机统计索引，原始日志保持不变。
+
+<img src="docs/preview-v0.21.0.png" width="348" alt="v0.21.0 示例面板，顶部显示 GPT-6.3 Astra、Persistent 思考档和快速档，下方显示本轮用量、对话累计、额度及费用估算">
 
 ## 从 ZIP 安装
 
@@ -12,20 +20,22 @@
 python -m pip install PySide6-Essentials
 ```
 
-在最新发行页的 **Assets** 中下载并解压 `codex-tokeny1-meter-v<版本>.zip`。升级时，如果已注册的同名市场指向旧解压目录，先运行 `codex plugin marketplace remove codex-usage-local`，再从新目录安装。在解压目录中打开 PowerShell，确认该目录包含 `.agents/plugins/marketplace.json` 和 `plugins/`，然后运行以下命令。
+在最新发行页的 **Assets** 中下载并解压 `codex-tokeny1-meter-v<版本>.zip`。在包含 `.agents/plugins/marketplace.json` 和 `plugins/` 的目录中打开 PowerShell。
+
+**从旧版升级**时，先运行 `codex plugin marketplace list` 检查市场路径。如果 `codex-usage-local` 指向旧目录，先运行 `codex plugin marketplace remove codex-usage-local`。如果已经指向当前目录，跳过下面第一行。
 
 ```powershell
 codex plugin marketplace add (Get-Location).Path
 $plugin = codex plugin add codex-usage-meter@codex-usage-local --json | ConvertFrom-Json
 ```
 
-如需让浮窗随 Codex 自动启动和退出，可在安装完成后注册当前用户的登录任务。
+如需让浮窗随 Codex 自动启动和退出，运行以下命令。已启用自动启动的用户升级时也要运行一次，让已有任务使用新版浮窗。
 
 ```powershell
 python (Join-Path $plugin.installedPath 'lifecycle.py') install
 ```
 
-也可以直接双击解压目录中 `plugins/codex-usage-meter/打开对话浮窗.vbs` 启动浮窗。用 `codex plugin list --marketplace codex-usage-local` 查看已安装的版本和启用状态。
+也可以直接双击解压目录中 `plugins/codex-usage-meter/打开对话浮窗.vbs` 启动浮窗。用 `codex plugin list --marketplace codex-usage-local` 确认版本为 `0.21.0`，状态为 `installed, enabled`。如果已打开的对话仍在使用旧版 MCP 工具，等当前任务结束后重启 Codex。
 
 ## 使用
 
@@ -36,7 +46,7 @@ python (Join-Path $plugin.installedPath 'lifecycle.py') install
 
 用量计算在本机完成。插件通过 stdio 和 Windows 命名管道工作，不监听 TCP/UDP 端口。后台联网读取公开费率、速度倍率和汇率。更多操作与统计口径见[浮窗手册](plugins/codex-usage-meter/README.md)。
 
-<img src="docs/preview-v0.20.0.png" width="360" alt="v0.20.0 统计面板和逐请求费用明细，使用示例数据">
+[查看逐请求费用明细示例](docs/preview-v0.20.0.png)
 
 ## 从源码构建与验证
 

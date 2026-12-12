@@ -2,9 +2,21 @@
 
 Windows 版 Codex 的本地 stdio 用量插件。默认在输入栏显示本轮速度和对话累计 token，单击可查看详情。支持 PySide6 和 Tkinter。
 
+## 查看模型与思考档位
+
 详情顶部显示本轮最近一笔已记录用量对应的模型和思考档位，例如 `GPT-6.3 Astra · High`。首笔用量到达前显示已知设置。Persistent 和 Ultra 属于思考档位，快速档、超快速档另行标注。缺少档位记录时不补猜。
 
 按模型查询 `usage_summary` 时，可输入 `GPT-6.3 Astra` 或 `gpt-6.3-astra`。报表优先使用每笔请求记录的模型，缺失时参考轮次、对话设置和模型改派记录。升级后首次扫描会从本机日志重建统计索引，原始日志保持不变。
+
+例如，一轮内先后有两次请求使用 GPT-6.3 Astra，另一次使用 GPT-6.2 Sol。面板顶部显示最近一笔的模型，按模型汇总时则分别计入两笔和一笔。要核对每笔请求，打开「本轮 → 按请求查看」。
+
+在 Codex 中可以直接提问「用统计插件查询最近 30 天 GPT-6.3 Astra 的用量和缓存命中率」。调用 MCP 工具 `usage_summary` 时，可传入以下参数。
+
+```json
+{"model": "GPT-6.3 Astra"}
+```
+
+## 额度与对话跟随
 
 详情面板会按标题和费用说明的实际行数调整高度。超过十分钟的额度快照仍在当前额度窗口内时，面板展示最近一次读数并标出采集时间。窗口重置后，面板等待新记录。
 
@@ -149,15 +161,21 @@ Windows 版 Codex 的本地 stdio 用量插件。默认在输入栏显示本轮�
 
 2026-10-26 本机未发现插件占用 1455，IPv4/IPv6 短暂 bind 测试成功后立即释放。截图的 os error 10013 是登录服务器启动失败；未复现当时环境，不能断言由插件导致，也不能将端口测试认作换号登录成功。
 
-## 安装与测试
+## 安装、升级与测试
 
-ZIP 根目录含 .agents/plugins/marketplace.json 与插件目录：
+在解压后的 ZIP 根目录打开 PowerShell。这里应包含 `.agents/plugins/marketplace.json` 和 `plugins/`。升级时先用 `codex plugin marketplace list` 检查路径。如果同名市场指向旧目录，运行 `codex plugin marketplace remove codex-usage-local`。如果已指向当前目录，跳过第一行。
 
-    codex plugin marketplace add "<解压目录绝对路径>"
-    codex plugin add codex-usage-meter@codex-usage-local
-    python -m unittest discover -s tests -q
+```powershell
+codex plugin marketplace add (Get-Location).Path
+$plugin = codex plugin add codex-usage-meter@codex-usage-local --json | ConvertFrom-Json
+codex plugin list --marketplace codex-usage-local
+```
 
-需要 Python 3.10+ 与 Tkinter，无 API key、Node 依赖或网络服务。发行包排除本机 .data、验收、截图、会话正文和认证材料。
+如需启用自动启动，或把已有启动任务切换到新版，运行 `python (Join-Path $plugin.installedPath 'lifecycle.py') install`。如当前对话仍连接旧版 MCP 工具，可在任务完成后重启 Codex。
+
+要验证安装包，请在同一目录运行 `python -m unittest discover -s plugins/codex-usage-meter/tests -q`。安装 `PySide6-Essentials` 后可同时运行 Qt 界面测试。
+
+需要 Python 3.10+ 和 Tkinter 或 PySide6。无需 API key 或 Node.js，插件不启动网络服务。发行包排除本机 .data、验收、截图、会话正文和认证材料。
 
 ## v0.13.0 数据读取恢复
 
