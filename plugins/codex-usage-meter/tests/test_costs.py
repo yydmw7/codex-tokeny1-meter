@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from costs import estimate, price_sample
+from hud_model import build_hud_snapshot
 from pricing import FX_URL, RATE_URL, SPEED_URL, PriceCatalog, parse_fx, parse_prices, parse_speeds
 from telemetry import SessionTelemetry
 
@@ -85,6 +86,34 @@ class EstimationTests(unittest.TestCase):
         self.request('a', 'second', 5)
         self.request('a', 'late_mirror', 3)
         self.assertEqual(estimate(self.tail, state())['turn'], '¥129.15')
+
+    def test_astra_persistent_is_effort_not_speed_and_uses_own_payg_rate(self):
+        data, failed = state()
+        data['prices']['data'] = parse_prices(card().replace('GPT A', 'GPT-6.3 Astra'))
+        data['speeds']['data'] = parse_speeds(SPEEDS.replace('GPT B', 'GPT-6.3 Astra'))
+        model = 'gpt-6.3-astra'
+        self.record('event_msg', dict(type='thread_settings_applied', thread_settings=dict(
+            model=model, reasoning_effort='persistent', service_tier='default')), 3)
+        self.assertEqual(estimate(self.tail, (data, failed))['current'],
+                         dict(model=model, effort='persistent', tier='standard'))
+        self.request('a', 'new', 4, model=model)
+        self.request('a', 'old', 2, model=model, effort='high', service_tier='priority')
+        result = estimate(self.tail, (data, failed), request_turn='a')
+        self.assertEqual(result['turn'], '¥172.20')
+        self.assertEqual([r['multiplier'] for r in result['rounds'][0]['requests']], ['2', '1'])
+        self.assertIsNone(price_sample((100, 0, 20), model, 'ultrafast', 1, data))
+        def badge(**kwargs):
+            return build_hud_snapshot(tail=self.tail, cost=result, **kwargs)['header']['model']
+        self.assertEqual(badge(), 'GPT-6.3 Astra · Persistent')
+        self.assertEqual(badge(loading=True), '')
+        self.record('event_msg', dict(type='task_started', turn_id='b'), 5)
+        self.assertNotIn('Persistent', badge())
+
+    def test_routed_request_badge_does_not_inherit_different_model_effort(self):
+        self.request('a', 'routed', 2, model='gpt-6.3-astra')
+        result = estimate(self.tail, ({}, set()))
+        self.assertEqual(result['turn'], '待定价')
+        self.assertEqual(build_hud_snapshot(tail=self.tail, cost=result)['header']['model'], 'GPT-6.3 Astra')
 
     def test_native_and_request_counters_never_charge_the_same_tokens_twice(self):
         self.record('event_msg', dict(type='token_count', info={'total_token_usage': self.first, 'last_token_usage': self.first}), 2)

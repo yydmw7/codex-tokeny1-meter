@@ -962,7 +962,7 @@ class RuntimeEngine:
         # Questions and per-request data belong in the panel, not the periodic status files.
         cost_status = None
         if self.cost and self.tail and not self.loading:
-            cost_status = {k: v for k, v in self.cost.items() if k not in ('turn_id', 'rounds')}
+            cost_status = {k: v for k, v in self.cost.items() if k not in ('turn_id', 'rounds', 'current')}
         return {
             'pid': os.getpid(),
             'thread_id': self.thread,

@@ -58,6 +58,44 @@ class MeterTests(unittest.TestCase):
             self.assertEqual(r['sources'],dict(request=1,legacy=0))
             self.assertEqual(r['totals']['cache_hit_percent'],50)
 
+    def test_astra_request_model_wins_without_changing_later_requests(self):
+        request = record()
+        request['payload']['model'] = 'gpt-6.3-astra'
+        self.write(meta()+[request, legacy(), record('r2')])
+        for name in ('GPT-6.3 Astra', 'GPT-6.3-Astra', 'gpt-6.3-astra'):
+            self.assertEqual(self.report(model=name)['totals']['total_tokens'], 120)
+        self.assertEqual(self.report(model='model-a')['totals']['requests'], 1)
+        self.assertEqual(self.report()['totals']['requests'], 2)
+
+    def test_settings_and_rerouting_across_incremental_scans(self):
+        def settings(thread):
+            return event('event_msg', dict(type='thread_settings_applied', thread_id=thread,
+                                          thread_settings=dict(model='gpt-6.3-astra', reasoning_effort='persistent')))
+        self.write(meta()+[settings('s1')])
+        self.report()
+        reroute = event('event_msg', dict(type='model_reroute', to_model='gpt-6.2-sol'))
+        self.write([record(), reroute, settings('other'), record('r2')], mode='a')
+        self.assertEqual(self.report(model='gpt-6.2-sol')['totals']['requests'], 1)
+        self.assertEqual(self.report(model='gpt-6.3-astra')['totals']['requests'], 1)
+
+    def test_upgrading_index_replays_unchanged_files(self):
+        request = record()
+        request['payload']['model_id'] = 'gpt-6.3-astra'
+        self.write(meta()+[request])
+        self.report()
+        with self.m.db:
+            self.m.db.execute("UPDATE meta SET value='3' WHERE key='parser_version'")
+            self.m.db.execute("UPDATE events SET model='model-a'")
+        self.assertEqual(self.report(model='gpt-6.3-astra')['totals']['requests'], 1)
+        self.assertEqual(self.report()['scan']['changed_files'], 0)
+
+    def test_start_without_context_pairs_usage_and_snapshot(self):
+        request = record()
+        request['payload'].update(turn_id='real', model='gpt-6.3-astra')
+        self.write([meta()[0], event('event_msg', dict(type='task_started', turn_id='real')),
+                    request, legacy()])
+        self.assertEqual(self.report()['sources'], dict(request=1, legacy=0))
+
     def test_fork_dedup_and_new_work(self):
         self.write(meta()+[record()])
         self.write(meta('fork')+[record(),record('r2',total=usage(200,40))],name='fork')

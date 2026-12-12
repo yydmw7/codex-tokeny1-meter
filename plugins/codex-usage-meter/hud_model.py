@@ -6,6 +6,7 @@ and fully testable in headless CI environments.
 from __future__ import annotations
 
 import math
+import re
 import time
 from dataclasses import dataclass
 from routing import needs_chat_selection
@@ -96,7 +97,25 @@ def clean_model_name(raw):
     name = raw.strip()
     if not name or name in ('未知模型', 'unknown', 'None'):
         return ''
-    return name
+    match = re.fullmatch(r'gpt-([0-9]+(?:\.[0-9]+)?)-(astra|sol|terra|luna)', name, re.I)
+    return f'GPT-{match[1]} {match[2].title()}' if match else name
+
+
+def model_badge(tail, cost, loading):
+    if not tail or loading:
+        return ''
+    current = (cost or {}).get('current')
+    if not current or cost.get('turn_id') != getattr(tail, 'turn', None):
+        return clean_model_name(getattr(tail, 'model', ''))
+    name = clean_model_name(current['model'])
+    if not name:
+        return ''
+    parts = [name]
+    if current['effort']:
+        parts.append(effort_name(current['effort']))
+    if current['tier'] and current['tier'] != 'standard':
+        parts.append(speed_name(current['tier']))
+    return ' · '.join(parts)
 
 
 def truncate_text(text, limit=18):
@@ -299,7 +318,7 @@ def build_hud_snapshot(
     pulse = bool(loading or active)
 
     chat_title = resolve_chat_title(thread, sessions or [], follow=follow, limit=None)
-    model_name = clean_model_name(getattr(tail, 'model', '')) if (tail and not loading) else ''
+    model_name = model_badge(tail, cost, loading)
 
     speed_value = format_speed_readout(rate, loading, perf_kind)
     avg_full, avg_short = format_recent_average(recent, loading)

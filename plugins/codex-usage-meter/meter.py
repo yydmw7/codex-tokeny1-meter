@@ -18,10 +18,21 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
-VERSION = "0.20.0"
+from pricing import model_key
+
+VERSION = "0.21.0"
+PARSER_VERSION = "4"
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 UTC = timezone.utc
+INDEX_EVENTS = (b'"token_count"', b'"thread_settings_applied"', b'"model_reroute"',
+                b'"task_started"', b'"turn_started"')
+
+
+def report_model(value):
+    """Accept Codex display names in filters without folding custom provider IDs."""
+    key = model_key(value)
+    return key if key.startswith('gpt-') else (value.strip() if isinstance(value, str) else '')
 
 
 def now():
@@ -69,11 +80,7 @@ class Meter:
         """)
         if 'turn' not in {r[1] for r in self.db.execute('PRAGMA table_info(events)')}:
             self.db.execute("ALTER TABLE events ADD COLUMN turn TEXT DEFAULT ''")
-        parser = self.db.execute("SELECT value FROM meta WHERE key='parser_version'").fetchone()
-        if not parser or parser[0] != '3':
-            # Only invalidate our derived index; the original files are never modified.
-            self.db.executescript('DELETE FROM events; DELETE FROM event_files; DELETE FROM files;')
-            self.db.execute("INSERT OR REPLACE INTO meta VALUES('parser_version','3')")
+        self.db.execute("CREATE INDEX IF NOT EXISTS events_turn ON events(session,turn,kind)")
         self.db.commit()
         self.status = {"scanning": False, "scanned_at": None, "files": 0, "errors": []}
 
@@ -83,10 +90,28 @@ class Meter:
         if typ == "session_meta":
             state.update(session=p.get("id", state["session"]), project=p.get("cwd") or "未知项目")
             return
-        if typ == "turn_context":
-            state.update(model=p.get("model") or "未知模型", project=p.get("cwd") or state["project"],
-                         turn=p.get("turn_id") or "unknown")
+        if p.get("thread_id") and p["thread_id"] != state["session"]:
             return
+        if typ == "event_msg" and p.get("type") in ("task_started", "turn_started"):
+            if p.get("turn_id") and p["turn_id"] != state.get("turn"):
+                state.update(turn=p["turn_id"], model=state.get("thread_model", "未知模型"))
+            return
+        if typ == "turn_context":
+            state.update(model=report_model(p.get("model") or p.get("model_id")) or state.get("thread_model") or "未知模型",
+                         project=p.get("cwd") or state["project"], turn=p.get("turn_id") or state.get("turn", "unknown"))
+            return
+        if typ == "event_msg" and p.get("type") == "thread_settings_applied":
+            settings = p.get("thread_settings")
+            if isinstance(settings, dict):
+                model = report_model(settings.get("model") or settings.get("model_id"))
+                if model:
+                    state.update(model=model, thread_model=model)
+            return
+        if typ == "event_msg" and p.get("type") == "model_reroute":
+            if not p.get("turn_id") or p["turn_id"] == state.get("turn"):
+                state["model"] = report_model(p.get("to_model")) or state["model"]
+            return
+        explicit_model = report_model(p.get("model") or p.get("model_id"))
         if typ == "event_msg" and p.get("type") == "token_count":
             limit = p.get("rate_limits")
             if isinstance(limit, dict) and ts:
@@ -110,7 +135,7 @@ class Meter:
             else:
                 usage = {k: max(0, total[k] - prev[k]) for k in FIELDS}
             state["prev"] = total
-            turn = state.get("turn", "unknown")
+            turn = p.get("turn_id") or state.get("turn", "unknown")
             if state.get("canonical_turn") == turn:
                 return
             if self.db.execute("SELECT 1 FROM events WHERE session=? AND turn=? AND kind='request' LIMIT 1",
@@ -119,11 +144,12 @@ class Meter:
             if not usage["total_tokens"]:
                 return
             # Inherited legacy history keeps timestamps; exclude the new fork ID from the key.
-            event_id = "legacy:" + digest([ts, state["model"], total, usage])
+            model = explicit_model or report_model(info.get("model") or info.get("model_id")) or state["model"]
+            event_id = "legacy:" + digest([ts, model, total, usage])
             kind = "legacy"
         elif typ == "token_usage_record" and p.get("usage") and ts:
-            if p.get('thread_id') and p['thread_id']!=state['session']:
-                return
+            # A single routed request does not change the model selected for later requests.
+            model = explicit_model or state["model"]
             usage = counts(p["usage"])
             total = counts(p.get("thread_token_usage") or p["usage"])
             response = p.get("response_id")
@@ -144,7 +170,7 @@ class Meter:
             return
         pair = digest([state["session"], total])
         self.db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (event_id, file, state["session"], ts, state["model"], state["project"], kind, pair,
+                        (event_id, file, state["session"], ts, model, state["project"], kind, pair,
                          *(usage[k] for k in FIELDS), turn))
         self.db.execute("INSERT OR IGNORE INTO event_files VALUES(?,?)", (event_id, file))
 
@@ -161,6 +187,13 @@ class Meter:
             if not paths:
                 errors.append("未发现本地会话日志；云端或其他电脑的会话不在此范围内。")
             try:
+                # Opening the HUD alone must not invalidate an existing report index.
+                parser = self.db.execute("SELECT value FROM meta WHERE key='parser_version'").fetchone()
+                if paths and (not parser or parser[0] != PARSER_VERSION):
+                    with self.db:
+                        for table in ('events', 'event_files', 'files'):
+                            self.db.execute(f'DELETE FROM {table}')
+                        self.db.execute("INSERT OR REPLACE INTO meta VALUES('parser_version',?)", (PARSER_VERSION,))
                 for path in paths:
                     key = str(path)
                     try:
@@ -190,7 +223,7 @@ class Meter:
                                 head = line[:220]
                                 if not any(t in head for t in (b'"session_meta"', b'"turn_context"', b'"token_usage_record"', b'"event_msg"')):
                                     continue
-                                if b'"event_msg"' in head and b'"token_count"' not in line[:400]:
+                                if b'"event_msg"' in head and not any(t in line[:400] for t in INDEX_EVENTS):
                                     continue
                                 try:
                                     self._consume(json.loads(line), state, key)
@@ -221,7 +254,7 @@ class Meter:
         low = datetime.combine(first, datetime.min.time(), tz).astimezone(UTC).isoformat()
         high = datetime.combine(last + timedelta(days=1), datetime.min.time(), tz).astimezone(UTC).isoformat()
         where, args = ["julianday(ts)>=julianday(?)", "julianday(ts)<julianday(?)"], [low, high]
-        for column, value in (("model", model), ("project", project)):
+        for column, value in (("model", report_model(model)), ("project", project)):
             if value:
                 where.append(column + "=?")
                 args.append(value)

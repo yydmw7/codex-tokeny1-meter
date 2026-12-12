@@ -647,6 +647,12 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             return math.ceil(max(anywhere.height(), words.height() if words.width() <= space else 0))
         return cost_detail_layout(cost, self.cost_scope, width-32, measure, self.round_browser)
 
+    def _model_text(self, label, width):
+        metrics = QFontMetricsF(self._font(9.5, medium=True, mono=True))
+        if metrics.horizontalAdvance(label) > width-192:
+            return label.replace(' · ', '\n', 1)
+        return label
+
     def _detail_layout(self, snap, width, breakdown=None):
         def text_height(font, text, space, minimum):
             bounds = QFontMetricsF(font).boundingRect(QRectF(0, 0, max(1, space), 100000), WRAPPED_TEXT, text)
@@ -660,7 +666,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             breakdown = self._cost_detail(cost, width)
         return detail_layout(
             len(snap['quotas']), snap['feedback']['visible'], len(snap['turn']['sparkline']) >= 2,
-            model_height=text_height(self._font(9.5, medium=True, mono=True), header['model'], width-192, 14),
+            model_height=text_height(self._font(9.5, medium=True, mono=True), self._model_text(header['model'], width), width-192, 14),
             title_height=text_height(self._font(12, medium=True), title, width-34, 18),
             amount_height=max(text_height(self._font(11, medium=True), value, col_width-8, 22) for _, value in amounts),
             note_height=text_height(self._font(9.5), cost['note'], width-34, 14),
@@ -1721,10 +1727,12 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._draw_toolbar(p, w, 12.0, theme, show_all=True)
         breakdown = self._cost_detail(snap['cost'], DETAIL_WIDTH)
         layout = self._detail_layout(snap, DETAIL_WIDTH, breakdown)
-        model = snap['header']['model']
+        model = self._model_text(snap['header']['model'], w)
         if model:
             p.setFont(self._font(9.5, medium=True, mono=True))
-            mw = max(12.0, min(w-180, math.ceil(QFontMetricsF(p.font()).horizontalAdvance(model)) + 12))
+            metrics = QFontMetricsF(p.font())
+            longest = max(metrics.horizontalAdvance(line) for line in model.split('\n'))
+            mw = max(12.0, min(w-180, math.ceil(longest) + 12))
             mrect = QRectF(pad + 14, 12, mw, layout.title_top-16)
             self._draw_rounded_box(p, mrect, 5.5, tile_fill, tile_border, 0.8)
             p.setPen(QColor(theme['muted']))

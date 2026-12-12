@@ -228,6 +228,8 @@ def estimate(tail, state, *, request_turn=None):
     assumed = False
     accounted = [0, 0, 0]
     models = set()
+    current = None
+    latest_at = -1
     settings = _effective_history(tail.price_settings) if tail else []
     for ident, row in (tail.turns.items() if tail else ()):
         turn = _Scope()
@@ -245,6 +247,11 @@ def estimate(tail, state, *, request_turn=None):
         first_usage = None
         for rid, values, at, model, tier, effort, has_reasoning in samples:
             model, tier, effort = _sample_identity(model, tier, effort, at, contexts, settings)
+            # Reuse the priced identity. A late mirror from an older request must not
+            # switch the HUD back to a previous model or reasoning effort.
+            if ident == tail.turn and (at or 0) >= latest_at:
+                latest_at = at or 0
+                current = dict(model=model, effort=effort, tier=tier)
             turn_efforts.add(effort)
             if model:
                 models.add(model)
@@ -296,8 +303,12 @@ def estimate(tail, state, *, request_turn=None):
         if not speeds:
             # Before the first request, show only settings in force for this turn.
             event_times = [row['end'], row['start'], contexts[-1][0] if contexts else None, *questions.values()]
+            if ident == tail.turn and tail.active and settings:
+                event_times.append(settings[-1][0])
             as_of = max((t for t in event_times if t is not None and t != float('inf')), default=0)
             model, tier, effort = _sample_identity('', '', '', as_of, contexts, settings)
+            if ident == tail.turn:
+                current = dict(model=model, effort=effort, tier=tier)
             multiplier = _speed_multiplier(model, tier, as_of, catalog) if tier else None
             speeds.add((tier, str(multiplier) if multiplier is not None else None))
             turn_efforts.add(effort)
@@ -342,7 +353,8 @@ def estimate(tail, state, *, request_turn=None):
         detail.append('用量记录不完整')
     if assumed:
         detail.append('未记速度按标准档')
-    return dict(turn=turn_text, turn_id=tail.turn if tail else None, session=session_text, fx_date=fx['date'] if fx else None,
+    return dict(turn=turn_text, turn_id=tail.turn if tail else None, current=current,
+                session=session_text, fx_date=fx['date'] if fx else None,
                 note=' · '.join(detail), models=sorted(models), unpriced=session.missing,
                 incomplete=bool(session.partial), assumed_standard=bool(assumed),
                 breakdown=dict(turn=turn_detail, session=session_detail), round_count=number, rounds=ordered_rounds)
