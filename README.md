@@ -4,7 +4,15 @@
 
 [下载最新版安装 ZIP](https://github.com/yydmw7/codex-tokeny1-meter/releases/latest) · [查看全部发行版本](https://github.com/yydmw7/codex-tokeny1-meter/releases)
 
-## v0.21.0 更新
+## v0.21.1 修复对话识别与用量条显示
+
+- **打开侧边聊天时**，统计条会定位到主对话的输入栏，显示主对话用量。无法确定主输入栏时，统计条会暂时隐藏。
+- **空白侧边聊天沿用主对话标题时**，插件会核对两者的关联，避免主对话卡在「同名对话待识别」。已有消息或用量的同名对话仍会单独识别。
+- **Windows 日志路径**支持带 `\\?\` 前缀的本地盘符路径。插件仍只读取会话目录和归档目录中的日志。
+
+从 v0.21.0 升级可沿用现有统计索引和设置。已启用自动启动的用户，请按下方步骤更新启动任务。
+
+### v0.21.0 模型与用量统计
 
 - **GPT-6.3 Astra** 的模型名和思考档位显示在详情顶部。快速档单独标注，长名称会在 Qt 面板中换行。
 - **同一轮切换模型**时，汇总报表优先按每笔请求记录的模型归类。单次改用其他模型不会改变后续请求的归属。
@@ -35,7 +43,7 @@ $plugin = codex plugin add codex-usage-meter@codex-usage-local --json | ConvertF
 python (Join-Path $plugin.installedPath 'lifecycle.py') install
 ```
 
-也可以直接双击解压目录中 `plugins/codex-usage-meter/打开对话浮窗.vbs` 启动浮窗。用 `codex plugin list --marketplace codex-usage-local` 确认版本为 `0.21.0`，状态为 `installed, enabled`。如果已打开的对话仍在使用旧版 MCP 工具，等当前任务结束后重启 Codex。
+也可以直接双击解压目录中 `plugins/codex-usage-meter/打开对话浮窗.vbs` 启动浮窗。用 `codex plugin list --marketplace codex-usage-local` 确认版本为 `0.21.1`，状态为 `installed, enabled`。如果已打开的对话仍在使用旧版 MCP 工具，等当前任务结束后重启 Codex。
 
 ## 使用
 

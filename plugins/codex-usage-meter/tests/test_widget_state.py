@@ -234,6 +234,19 @@ class WidgetStateTests(unittest.TestCase):
         self.assertEqual(w.thread, A)
         w.bind.assert_not_called()
 
+    def test_background_confirmation_ignores_only_unused_same_title_attachment(self):
+        w, packet = self.background_read()
+        w.tail = 'log A'
+        w.sessions[1].update(name='甲', empty_attachment_parent=A)
+        w.accept_frames(packet)
+        self.assertEqual(w.confirmed_thread, A)
+        self.assertFalse(w.loading)
+        del w.sessions[1]['empty_attachment_parent']
+        w.accept_frames(packet)
+        self.assertIsNone(w.confirmed_thread)
+        self.assertTrue(w.loading)
+        w.bind.assert_not_called()
+
     def test_background_confirmation_keeps_a_real_log_error(self):
         w, packet = self.background_read()
         w.error, w.tail = '日志读取失败 · PermissionError', 'older data'

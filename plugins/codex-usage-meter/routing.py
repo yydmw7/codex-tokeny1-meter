@@ -20,6 +20,14 @@ def current_title_matches(sessions, titles):
     return [s for s in sessions if normalized(s.get('name')) in titles]
 
 
+def title_owners(candidates):
+    """An unused attached draft inherits its parent's name until it starts a chat."""
+    owners = {s['id']: normalized(s.get('name')) for s in candidates
+              if not s.get('empty_attachment_parent')}
+    return {s['id'] for s in candidates
+            if owners.get(s.get('empty_attachment_parent')) != normalized(s.get('name'))}
+
+
 def needs_chat_selection(status):
     return (status or '').startswith(('同名对话待识别', '同名标识冲突'))
 
@@ -57,6 +65,7 @@ def resolve_thread(frame,sessions,ipc):
     if not document and window_title not in ('', 'codex', 'chatgpt'):
         titles.add(window_title)
     candidates = current_title_matches(sessions, titles)
+    current = bool(candidates)
     if not candidates:
         candidates = [s for s in sessions if any(normalized(alias) in titles for alias in s.get('aliases', []))]
     matches={s['id'] for s in candidates}
@@ -71,6 +80,10 @@ def resolve_thread(frame,sessions,ipc):
             if len(native)==1 and mapped not in native:return None,'同名标识冲突 · 右键可手动固定'
             return mapped,'同名对话 · 页面标识已校验'
         if len(native)==1:return next(iter(native)),'同名对话 · IPC 标识已校验'
+        if current and not native and not anchored:
+            owners = title_owners(candidates)
+            if len(owners)==1:
+                return next(iter(owners)),'同名对话 · 已排除空白附属对话'
         return None,'同名对话待识别 · 右键可手动固定'
     if len(matches)==1:
         ident=next(iter(matches))

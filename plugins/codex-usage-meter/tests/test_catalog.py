@@ -6,11 +6,45 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from catalog import CatalogRefresh,read_catalog
+from catalog import CatalogRefresh,local_rollout,read_catalog
+from routing import resolve_thread
 from unittest.mock import patch
 A='00000001-0000-7000-8000-000000000001'
 B='00000002-0000-7000-8000-000000000002'
 class CatalogTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'win32', 'Win32 extended paths')
+    def test_extended_drive_paths_are_deduplicated_and_confined(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / 'sessions').mkdir()
+            path = home / 'sessions' / 'chat.jsonl'
+            path.touch()
+            extended = '\\\\?\\' + str(path)
+            self.assertEqual(local_rollout(home, extended), str(path.resolve()))
+            self.assertIsNone(local_rollout(home, '\\\\?\\' + str(path.parent / '..' / 'outside.jsonl')))
+
+    def test_inherited_empty_attachment_stops_being_ignored_on_first_activity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            frame = dict(document_title='同名')
+            (home/'session_index.jsonl').write_text(''.join(
+                json.dumps(dict(id=ident, thread_name='同名'))+'\n' for ident in (A,B)),encoding='utf-8')
+            with closing(sqlite3.connect(home/'state_5.sqlite')) as db:
+                db.execute('CREATE TABLE threads(id,title,rollout_path,first_user_message,tokens_used,attached_thread_parent_id)')
+                db.executemany('INSERT INTO threads VALUES(?,?,?,?,?,?)',
+                               [(A,'原问题','','原问题',50,None),(B,'','','',0,A)])
+                db.commit()
+                rows = read_catalog(home)
+                self.assertEqual(len(rows),2)
+                self.assertEqual(resolve_thread(frame,rows,{})[0],A)
+                self.assertEqual(resolve_thread(frame,rows,dict(connected=True,ids=[B]))[0],B)
+                for title,first,tokens,parent in [('', '', 0, None),('新问题','',0,A),('', '消息',0,A),('', '',1,A)]:
+                    with self.subTest(title=title,first=first,tokens=tokens,parent=parent):
+                        db.execute('UPDATE threads SET title=?,first_user_message=?,tokens_used=?,attached_thread_parent_id=? WHERE id=?',
+                                   (title,first,tokens,parent,B))
+                        db.commit()
+                        self.assertIsNone(resolve_thread(frame,read_catalog(home,rows),{})[0])
+
     def test_stale_foreign_index_entry_does_not_hide_real_source_errors(self):
         with tempfile.TemporaryDirectory() as folder:
             home=Path(folder)

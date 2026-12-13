@@ -57,8 +57,21 @@ $rowCache.Add($typeProperty)
 $rowCache.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
 $rowCache.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
 
-function Get-ComposerControls($root) {
-    $anchors = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $permissionCondition) | Where-Object { -not $_.Current.IsOffscreen })
+$toolbarCondition = [System.Windows.Automation.PropertyCondition]::new($typeProperty, [System.Windows.Automation.ControlType]::ToolBar)
+function Get-MainChatBounds($root, $documentTitle) {
+    if (-not $documentTitle -or $documentTitle -in 'ChatGPT','Codex') { return }
+    $titleCondition = [System.Windows.Automation.PropertyCondition]::new($nameProperty, $documentTitle)
+    $matchesFound = @(
+        foreach ($bar in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $toolbarCondition)) {
+            if ($bar.Current.IsOffscreen) { continue }
+            $label = $bar.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $titleCondition)
+            if ($null -ne $label -and -not $label.Current.IsOffscreen) { $bar.Current.BoundingRectangle }
+        }
+    )
+    if ($matchesFound.Count -eq 1 -and $matchesFound[0].Width -gt 0) { $matchesFound[0] }
+}
+
+function Get-ComposerControls($anchors) {
     if ($anchors.Count -ne 1) { return }
     $permission = $anchors[0].Current.BoundingRectangle
     if ($permission.IsEmpty -or $permission.Height -le 0) { return }
@@ -104,6 +117,22 @@ while ($true) {
                         }
                     }
                 } catch { $documentTitle = '' }
+                # Side chats have their own composer. Only use the column under the
+                # toolbar that names the current document, never mix the two chats.
+                $mainChat = $null
+                $anchors = @()
+                try {
+                    $anchors = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $permissionCondition) | Where-Object { -not $_.Current.IsOffscreen })
+                    if ($anchors.Count -gt 1) {
+                        $mainChat = Get-MainChatBounds $root $documentTitle
+                        if ($null -ne $mainChat) {
+                            $anchors = @($anchors | Where-Object {
+                                $box = $_.Current.BoundingRectangle
+                                $box.Left -ge $mainChat.Left -and $box.Right -le $mainChat.Right -and $box.Top -ge $mainChat.Bottom
+                            })
+                        }
+                    }
+                } catch { $anchors = @() }
                 $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$textCondition)
                 $names = [System.Collections.Generic.List[string]]::new()
                 $headers = [System.Collections.Generic.List[string]]::new()
@@ -111,8 +140,9 @@ while ($true) {
                 for ($i=0; $i -lt [Math]::Min($nodes.Count,2500); $i++) {
                     $cur=$nodes.Item($i).Current
                     if (-not $cur.IsOffscreen -and $cur.Name) {
-                        $names.Add($cur.Name)
                         $nr=$cur.BoundingRectangle
+                        if ($null -ne $mainChat -and ($nr.X -lt $mainChat.Left -or $nr.X -ge $mainChat.Right)) { continue }
+                        $names.Add($cur.Name)
                         if ($nr.X -ge ($rect.X+$rect.Width*0.16) -and $nr.X -lt ($rect.X+$rect.Width*0.84) -and $nr.Y -lt ($rect.Y+145)) {
                             $headers.Add($cur.Name)
                             $headerKeys.Add(($nodes.Item($i).GetRuntimeId() -join '.'))
@@ -122,7 +152,7 @@ while ($true) {
                 $text = $names -join "`n"
                 if ($text.Length -gt 200000) { $text=$text.Substring($text.Length-200000) }
                 $work = [System.Windows.Forms.Screen]::FromHandle($handle).WorkingArea
-                try { $composer = @(Get-ComposerControls $root) } catch { $composer = @() }
+                try { $composer = @(Get-ComposerControls $anchors) } catch { $composer = @() }
                 $frames += @{ hwnd=$handle.ToInt64(); pid=[MeterWindow]::ProcessId($handle); title=[MeterWindow]::Title($handle); document_title=$documentTitle; text=$text; headers=@($headers); header_keys=@($headerKeys);
                     composer_controls=$composer;
                     is_codex=$true; work=@($work.Left,$work.Top,$work.Right,$work.Bottom);

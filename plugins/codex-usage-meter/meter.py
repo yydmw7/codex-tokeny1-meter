@@ -20,7 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from pricing import model_key
 
-VERSION = "0.21.0"
+VERSION = "0.21.1"
 PARSER_VERSION = "4"
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")

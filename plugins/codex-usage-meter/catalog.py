@@ -42,7 +42,12 @@ def local_rollout(home,value,*,roots=None):
     if not value:return None
     try:
         if roots is None:roots=[(home/folder).resolve() for folder in ('sessions','archived_sessions')]
-        p=Path(value).resolve()
+        p=Path(value)
+        # Codex can store the same local drive path with a Win32 extended prefix.
+        # Normalize before resolving so the root check still catches junctions and '..'.
+        if p.drive.startswith('\\\\?\\') and len(p.drive)==6 and p.drive.endswith(':') and p.root:
+            p=Path(str(p)[4:])
+        p=p.resolve()
         if p.suffix=='.jsonl' and any(p.is_relative_to(root) for root in roots):return str(p)
     except (OSError,ValueError):pass
     return None
@@ -69,6 +74,8 @@ def stale_foreign_rollout(filename, thread_id):
 def read_catalog(home,existing=()):
     home=Path(home);items={s['id']:{**s,'files':list(s.get('files',[])),'aliases':list(s.get('aliases',[])),
                                 'anchors':list(s.get('anchors',[]))} for s in existing}
+    for item in items.values():
+        item.pop('empty_attachment_parent',None)
     roots = [(home / folder).resolve() for folder in ('sessions', 'archived_sessions')]
     def put(ident,name,path=None,anchor=None):
         if not isinstance(ident,str) or not UUID.fullmatch(ident):return
@@ -87,8 +94,15 @@ def read_catalog(home,existing=()):
                 cols={r[1] for r in conn.execute('PRAGMA table_info(threads)')}
                 if not {'id','title','rollout_path'}.issubset(cols):continue
                 anchor='first_user_message' if 'first_user_message' in cols else "''"
-                for ident,title,path,first in conn.execute('SELECT id,title,rollout_path,'+anchor+' FROM threads'):
+                parent = 'NULL'
+                if {'attached_thread_parent_id','first_user_message','tokens_used'} <= cols:
+                    parent = ("CASE WHEN title='' AND first_user_message='' AND tokens_used=0 "
+                              "THEN attached_thread_parent_id END")
+                for ident,title,path,first,empty_parent in conn.execute(
+                        f'SELECT id,title,rollout_path,{anchor},{parent} FROM threads'):
                     put(ident,title,local_rollout(home,path,roots=roots),first)
+                    if ident in items and isinstance(empty_parent,str) and UUID.fullmatch(empty_parent):
+                        items[ident]['empty_attachment_parent']=empty_parent
             break
         except (OSError,sqlite3.Error):continue
     try:

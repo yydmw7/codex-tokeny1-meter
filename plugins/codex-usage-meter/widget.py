@@ -37,7 +37,7 @@ from placement import OverlayPlacement
 from pricing import PriceCatalog
 from rate_filter import StableRate
 from round_history import RoundBrowser
-from routing import IPCMonitor, chat_document_title, current_title_matches, needs_chat_selection, resolve_thread
+from routing import IPCMonitor, chat_document_title, current_title_matches, needs_chat_selection, resolve_thread, title_owners
 from sizing import ScaledCanvas, effective_scale, normalize_scale
 from skins import (
     SKINS,
@@ -563,7 +563,7 @@ class RuntimeEngine:
         if (len(frames) == 1 and data.get('targets') == 1 and not data.get('minimized')
                 and not data.get('error') and not data.get('failures')):
             title = chat_document_title(frames[0])
-        matches = {s['id'] for s in current_title_matches(self.sessions, {title})} if title else set()
+        matches = title_owners(current_title_matches(self.sessions, {title})) if title else set()
         if matches == {self.load_target}:
             self.confirmed_thread = self.load_target
             self.route_source = 'background-document'
