@@ -985,7 +985,9 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self._sync_pulse_timer(False)
             speed, total, waiting = snap['composer']
             self.update_composer_dots(waiting)
-            key = (self.composer_strip.logical_width, self.render_scale, self.composer_background,
+            # Collapsing the sidebar can move the layered window without changing its text or size.
+            key = (self.composer_strip.x, self.composer_strip.y,
+                   self.composer_strip.logical_width, self.render_scale, self.composer_background,
                    speed, total if self.composer_strip.logical_width == self.composer_strip.wide else '')
             if key == self._strip_paint_key:
                 return

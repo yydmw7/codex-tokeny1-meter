@@ -58,33 +58,38 @@ $rowCache.Add([System.Windows.Automation.AutomationElement]::BoundingRectanglePr
 $rowCache.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
 
 $toolbarCondition = [System.Windows.Automation.PropertyCondition]::new($typeProperty, [System.Windows.Automation.ControlType]::ToolBar)
-function Get-MainChatBounds($root, $documentTitle) {
-    if (-not $documentTitle -or $documentTitle -in 'ChatGPT','Codex') { return }
-    $titleCondition = [System.Windows.Automation.PropertyCondition]::new($nameProperty, $documentTitle)
+function Get-MainChatToolbar($root, $documentTitle) {
+    # The header moves all the way to the left when the navigation sidebar closes.
+    # Prefer the actual title element, independent of the window width or zoom.
+    $hasTitle = $documentTitle -and $documentTitle -notin 'ChatGPT','Codex'
+    $labelCondition = $textCondition
+    if ($hasTitle) {
+        $labelCondition = [System.Windows.Automation.PropertyCondition]::new($nameProperty, $documentTitle)
+    }
     $matchesFound = @(
         foreach ($bar in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $toolbarCondition)) {
-            if ($bar.Current.IsOffscreen) { continue }
-            $label = $bar.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $titleCondition)
-            if ($null -ne $label -and -not $label.Current.IsOffscreen) { $bar.Current.BoundingRectangle }
+            $info = $bar.Current
+            $bounds = $info.BoundingRectangle
+            if ($info.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { continue }
+            if (-not $hasTitle -and $info.Name -notin '聊天工具栏','聊天工具列','Chat toolbar') { continue }
+            $labels = @($bar.FindAll([System.Windows.Automation.TreeScope]::Descendants, $labelCondition) |
+                Where-Object { -not $_.Current.IsOffscreen -and $_.Current.Name -and -not $_.Current.BoundingRectangle.IsEmpty })
+            # A named button and its text child can both match the document title.
+            if ($labels.Count -eq 0 -or (-not $hasTitle -and $labels.Count -ne 1)) { continue }
+            $label = $labels[-1]
+            @{ title=$label.Current.Name; key=($label.GetRuntimeId() -join '.'); bounds=$bounds }
         }
     )
-    if ($matchesFound.Count -eq 1 -and $matchesFound[0].Width -gt 0) { $matchesFound[0] }
+    if ($matchesFound.Count -eq 1) { $matchesFound[0] }
 }
 
-function Get-ComposerControls($anchors) {
-    if ($anchors.Count -ne 1) { return }
-    $permission = $anchors[0].Current.BoundingRectangle
-    if ($permission.IsEmpty -or $permission.Height -le 0) { return }
-    $group = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($anchors[0])
-    if ($null -eq $group) { return }
-    $scope = $rowCache.Activate()
-    try { $controls = $group.FindAll([System.Windows.Automation.TreeScope]::Descendants, $rowCondition) }
-    finally { $scope.Dispose() }
-    foreach ($control in $controls) {
+function Get-ComposerRow($controls) {
+    # Use one cached layout for both anchors and all occupied spaces. The live
+    # permission button can move while the sidebar is animating.
+    $items = foreach ($control in $controls) {
         $item = $control.Cached
         $bounds = $item.BoundingRectangle
-        if ($item.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0 -or
-            $bounds.Bottom -le $permission.Top -or $bounds.Top -ge $permission.Bottom) { continue }
+        if ($item.IsOffscreen -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0) { continue }
         $role = 'occupied'
         if ($item.ControlType -in [System.Windows.Automation.ControlType]::Button,[System.Windows.Automation.ControlType]::ComboBox) {
             if ($permissionNames -contains $item.Name) { $role = 'permission' }
@@ -92,8 +97,44 @@ function Get-ComposerControls($anchors) {
         }
         @{ role=$role; bounds=@($bounds.Left,$bounds.Top,$bounds.Right,$bounds.Bottom) }
     }
+    $permissions = @($items | Where-Object role -eq 'permission')
+    if ($permissions.Count -ne 1) { return }
+    $permission = $permissions[0].bounds
+    $items | Where-Object { $_.bounds[3] -gt $permission[1] -and $_.bounds[1] -lt $permission[3] }
 }
 
+function Get-ComposerControls($root, $toolbar, $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker) {
+    $anchors = @(
+        foreach ($anchor in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $permissionCondition)) {
+            $item = $anchor.Current
+            $box = $item.BoundingRectangle
+            if ($item.IsOffscreen -or $box.IsEmpty -or $box.Width -le 0 -or $box.Height -le 0) { continue }
+            if ($toolbar -and ($box.Left -lt $toolbar.bounds.Left -or $box.Right -gt $toolbar.bounds.Right -or
+                $box.Top -lt $toolbar.bounds.Bottom)) { continue }
+            $anchor
+        }
+    )
+    if ($anchors.Count -ne 1) { return }
+    $group = $walker.GetParent($anchors[0])
+    # A compact layout can put the left buttons in a separate nested group.
+    # Stop at the editor rather than looking for a model in the message history.
+    for ($depth = 0; $depth -lt 2 -and $null -ne $group; $depth++) {
+        $scope = $rowCache.Activate()
+        try { $controls = $group.FindAll([System.Windows.Automation.TreeScope]::Descendants, $rowCondition) }
+        finally { $scope.Dispose() }
+        $row = @(Get-ComposerRow $controls)
+        if ($depth -eq 0 -and $row.role -contains 'model') { return $row }
+        $editors = @($controls | Where-Object { $_.Cached.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and -not $_.Cached.IsOffscreen })
+        if ($depth -eq 1) {
+            if ($editors.Count -eq 1 -and $row.role -contains 'model') { return $row }
+            return
+        }
+        if ($editors.Count -gt 0) { return }
+        $group = $walker.GetParent($group)
+    }
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
 while ($true) {
     $frames = @()
     $failures = @()
@@ -117,33 +158,27 @@ while ($true) {
                         }
                     }
                 } catch { $documentTitle = '' }
-                # Side chats have their own composer. Only use the column under the
-                # toolbar that names the current document, never mix the two chats.
-                $mainChat = $null
-                $anchors = @()
+                $toolbar = $null
                 try {
-                    $anchors = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $permissionCondition) | Where-Object { -not $_.Current.IsOffscreen })
-                    if ($anchors.Count -gt 1) {
-                        $mainChat = Get-MainChatBounds $root $documentTitle
-                        if ($null -ne $mainChat) {
-                            $anchors = @($anchors | Where-Object {
-                                $box = $_.Current.BoundingRectangle
-                                $box.Left -ge $mainChat.Left -and $box.Right -le $mainChat.Right -and $box.Top -ge $mainChat.Bottom
-                            })
-                        }
-                    }
-                } catch { $anchors = @() }
+                    $toolbar = Get-MainChatToolbar $root $documentTitle
+                } catch { $toolbar = $null }
+                $mainChat = $toolbar.bounds
+                try { $composer = @(Get-ComposerControls $root $toolbar) } catch { $composer = @() }
                 $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$textCondition)
                 $names = [System.Collections.Generic.List[string]]::new()
                 $headers = [System.Collections.Generic.List[string]]::new()
                 $headerKeys = [System.Collections.Generic.List[string]]::new()
+                if ($toolbar) {
+                    $headers.Add($toolbar.title)
+                    $headerKeys.Add($toolbar.key)
+                }
                 for ($i=0; $i -lt [Math]::Min($nodes.Count,2500); $i++) {
                     $cur=$nodes.Item($i).Current
                     if (-not $cur.IsOffscreen -and $cur.Name) {
                         $nr=$cur.BoundingRectangle
                         if ($null -ne $mainChat -and ($nr.X -lt $mainChat.Left -or $nr.X -ge $mainChat.Right)) { continue }
                         $names.Add($cur.Name)
-                        if ($nr.X -ge ($rect.X+$rect.Width*0.16) -and $nr.X -lt ($rect.X+$rect.Width*0.84) -and $nr.Y -lt ($rect.Y+145)) {
+                        if (-not $toolbar -and $nr.X -ge ($rect.X+$rect.Width*0.16) -and $nr.X -lt ($rect.X+$rect.Width*0.84) -and $nr.Y -lt ($rect.Y+145)) {
                             $headers.Add($cur.Name)
                             $headerKeys.Add(($nodes.Item($i).GetRuntimeId() -join '.'))
                         }
@@ -152,7 +187,14 @@ while ($true) {
                 $text = $names -join "`n"
                 if ($text.Length -gt 200000) { $text=$text.Substring($text.Length-200000) }
                 $work = [System.Windows.Forms.Screen]::FromHandle($handle).WorkingArea
-                try { $composer = @(Get-ComposerControls $anchors) } catch { $composer = @() }
+                # A sidebar transition can replace the button group mid-sample.
+                # Check the fresh tree once before reporting an absent row.
+                if ($toolbar -and -not $composer.Count -and $handle -eq [MeterWindow]::GetForegroundWindow()) {
+                    try {
+                        $fresh = Get-MainChatToolbar $root $documentTitle
+                        if ($fresh.title -eq $toolbar.title) { $composer = @(Get-ComposerControls $root $fresh) }
+                    } catch { $composer = @() }
+                }
                 $frames += @{ hwnd=$handle.ToInt64(); pid=[MeterWindow]::ProcessId($handle); title=[MeterWindow]::Title($handle); document_title=$documentTitle; text=$text; headers=@($headers); header_keys=@($headerKeys);
                     composer_controls=$composer;
                     is_codex=$true; work=@($work.Left,$work.Top,$work.Right,$work.Bottom);

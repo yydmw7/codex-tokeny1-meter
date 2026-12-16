@@ -1480,7 +1480,7 @@ class Widget(RuntimeEngine):
             total = ''
         self.update_composer_dots(waiting)
         bg = self.composer_background
-        paint = ('composer', strip.logical_width, strip.scale, bg, speed, total)
+        paint = ('composer', strip.logical_width, strip.scale, bg, speed, total, strip.x, strip.y)
         previous = getattr(self, 'last_paint', None)
         if paint == previous:
             return
