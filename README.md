@@ -4,13 +4,34 @@
 
 [下载最新版安装 ZIP](https://github.com/yydmw7/codex-tokeny1-meter/releases/latest) · [查看全部发行版本](https://github.com/yydmw7/codex-tokeny1-meter/releases)
 
-## v0.21.2 修复收起左侧栏后统计条消失的问题
+## v0.23.0 更新
+
+本次正式版合并了 v0.22.0 的统计修复。使用 v0.21.x 的用户可以[直接升级](#从-zip-安装)。[查看完整更新说明](docs/releases/v0.23.0.md)
+
+### 在展开面板手动检测模型指纹
+
+单击统计条，在展开面板底部选择「模型指纹 → 手动检测」。核对本轮日志记录的模型、思考档位和预计消耗后，单击「开始检测」。主浮窗保持原样，平时查看统计不会触发检测。
+
+**每次检测会消耗账号额度。** 三组临时请求独立于当前对话，首次实测约 80 秒、3.5 万 Token。面板单列检测消耗，常规用量和费用统计不计入这些请求。插件使用 [Dubias 离线参考库](plugins/codex-usage-meter/dubias/README.md) 比对新答卷的行为特征，结果仅供参考，无法验证历史对话的实际模型。
+
+![模型指纹检测示例，从左到右为手动入口、消耗确认和样本回放结果](docs/preview-v0.23.0.png)
+
+### 统计修复与无数据时的显示
+
+- **子代理与分支**分别归账。分支的「历史累计」包含继承用量，「分支新增」只显示分支自身消耗。跨会话汇总和分支费用只计新增部分。
+- **日志延迟写入**时，逐轮核对请求与快照，在 `usage_summary` 中标明记录完整性和暂估缺口。后续记录补齐时重新核算。
+- **历史索引**在从旧解析器升级后首次扫描时自动重建。归档和迁移不会重复计数，所有来源都已移除的记录会从索引中清除。
+- **初始化、切换对话或暂无有效统计**时静默隐藏，取得读数再显示，不留「读取中」占位。
+
+## 以往更新
+
+### v0.21.2 输入栏适配
 
 - **收起左侧栏后**，插件会从聊天工具栏识别移到窗口左侧的对话标题。
 - **展开或收起侧栏时**，统计条会跟随输入栏移到新位置。即使速度和累计用量没有变化，Qt 和 Tk 两种界面也会重绘统计条。
 - **输入栏按钮分组显示时**，插件会在同一个输入栏内查找权限按钮和模型选择器，避开上下文用量圆环。无法确定唯一位置时，统计条会暂时隐藏。
 
-从 v0.21.0 或 v0.21.1 升级可保留统计索引和设置。已启用自动启动的用户，请按[安装与升级步骤](#从-zip-安装)更新启动任务。
+从 v0.21.x 升级可保留界面设置。已启用自动启动的用户，请按[安装与升级步骤](#从-zip-安装)更新启动任务。
 
 ### v0.21.1 修复对话识别与用量条显示
 
@@ -34,6 +55,12 @@
 python -m pip install PySide6-Essentials
 ```
 
+如需使用[手动指纹检测](plugins/codex-usage-meter/README.md#手动模型指纹检测)，请在运行浮窗的 Python 环境中安装以下可选依赖。安装包已包含检测器和离线参考数据。仅使用常规统计可跳过此步。
+
+```powershell
+python -m pip install "numpy>=1.26" "httpx>=0.28"
+```
+
 在最新发行页的 **Assets** 中下载并解压 `codex-tokeny1-meter-v<版本>.zip`。在包含 `.agents/plugins/marketplace.json` 和 `plugins/` 的目录中打开 PowerShell。
 
 **从旧版升级**时，先运行 `codex plugin marketplace list` 检查市场路径。如果 `codex-usage-local` 指向旧目录，先运行 `codex plugin marketplace remove codex-usage-local`。如果已经指向当前目录，跳过下面第一行。
@@ -49,7 +76,7 @@ $plugin = codex plugin add codex-usage-meter@codex-usage-local --json | ConvertF
 python (Join-Path $plugin.installedPath 'lifecycle.py') install
 ```
 
-也可以直接双击解压目录中 `plugins/codex-usage-meter/打开对话浮窗.vbs` 启动浮窗。用 `codex plugin list --marketplace codex-usage-local` 确认版本为 `0.21.2`，状态为 `installed, enabled`。如果已打开的对话仍在使用旧版 MCP 工具，等当前任务结束后重启 Codex。
+也可以直接双击解压目录中 `plugins/codex-usage-meter/打开对话浮窗.vbs` 启动浮窗。用 `codex plugin list --marketplace codex-usage-local` 确认版本为 `0.23.0`，状态为 `installed, enabled`。如果已打开的对话仍在使用旧版 MCP 工具，等当前任务结束后重启 Codex。
 
 ## 使用
 
@@ -95,4 +122,4 @@ GitHub Actions 会检出标签对应的提交，在 Windows 上运行测试。�
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE)。实现参考见[开源实现对照](plugins/codex-usage-meter/开源实现对照.md)。
+本项目采用 [MIT License](LICENSE)。随附的 Dubias 组件保留[上游 MIT 许可证](plugins/codex-usage-meter/dubias/LICENSE)。实现参考见[开源实现对照](plugins/codex-usage-meter/开源实现对照.md)。

@@ -70,10 +70,13 @@ class CaptureRecoveryTests(unittest.TestCase):
     def test_manual_binding_recovers_display_after_fresh_foreground_frame(self):
         w=self.widget();w.accept_frames=Widget.accept_frames.__get__(w)
         w.host={'hwnd':99};w.follow=False;w.loading=True;w.tail=object();w.error=None
-        w.position=Mock();w.visible=False;w.show_overlay=Mock()
+        w.position=Mock();w.visible=False;w._ui_show=Mock()
+        w.thread='a';w.reconnecting_thread=None;w.history=[];w.last_render=None
+        w.draw=Widget.draw.__get__(w);w._draw_stats=Mock()
+        w.hud_snapshot=lambda:dict(composer=('1 tok/s',''))
         w.accept_frames({'frames':[{'is_codex':True,'hwnd':99,'pid':123}],
                          'foreground_hwnd':99,'foreground_pid':123})
-        self.assertFalse(w.loading);self.assertTrue(w.app_active);w.show_overlay.assert_called_once()
+        self.assertFalse(w.loading);self.assertTrue(w.app_active);w._ui_show.assert_called_once()
 
 
 if __name__=='__main__':unittest.main()

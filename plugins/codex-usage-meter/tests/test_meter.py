@@ -140,7 +140,7 @@ class MeterTests(unittest.TestCase):
     def test_rewrite_preserves_duplicate_provenance(self):
         self.write(meta()+[record()]);self.write(meta()+[record()],name='copy')
         self.assertEqual(self.report()['totals']['total_tokens'],120)
-        self.write(meta()+[record('r3',usage(1,1))])
+        self.write(meta()+[record('r3',usage(1,1,0,0))])
         self.assertEqual(self.report()['totals']['total_tokens'],122)
 
     def test_archive_move(self):

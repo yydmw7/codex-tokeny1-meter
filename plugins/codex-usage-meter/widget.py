@@ -15,6 +15,7 @@ from accounts import AccountBoundary, snapshot, windows as quota_windows
 from catalog import CatalogRefresh, read_catalog
 from composer import ComposerStrip, composer_inks, free_composer_slot
 from costs import estimate
+from fingerprint import FingerprintPanel, target_for
 from hud_model import (
     VIEW_MODES,
     build_hud_snapshot,
@@ -25,7 +26,7 @@ from hud_model import (
     normalize_view_mode,
 )
 from live import visible_reply
-from meter import Meter, ROOT
+from meter import Meter, ROOT, VERSION, PARSER_VERSION
 from native_window import (
     configure_overlay,
     foreground_window,
@@ -82,6 +83,7 @@ class RuntimeEngine:
 
     def _init_runtime_state(self, thread=None, home=None, data=None):
         self.meter = Meter(home, data)
+        self.fingerprint = FingerprintPanel(self.meter.home)
         self.preferences_path = self.meter.data / 'ui-settings.json'
         prefs = read_preferences(self.preferences_path)
         self.skin = prefs['skin']
@@ -157,10 +159,7 @@ class RuntimeEngine:
         self.host = None
         self.composer_strip = None
         self.composer_background = '#2e2e2e'
-        self.last_composer_reading = None
         self.reconnecting_thread = None
-        self.composer_dots_started = None
-        self.composer_dots = ''
         self.app_active = False
         self.route_source = '等待窗口'
         self.error = None
@@ -316,11 +315,10 @@ class RuntimeEngine:
             return
         candidate = next((s for s in self.sessions if s['id'] == ident), None)
         if ident != self.thread:
+            self.fingerprint.pending = None
             self.cost_scope = None
             self.round_browser = RoundBrowser()
-            self.last_composer_reading = None
             self.reconnecting_thread = None
-            self.composer_dots_started = None
         self.epoch += 1
         generation = self.epoch
         self.load_target = ident
@@ -512,7 +510,6 @@ class RuntimeEngine:
             self.drag_end()
             self.app_active = False
             self._confirm_background_target(frames, data)
-            # Routing/loading within Codex never hides the overlay. Only leaving the app does.
             if not data.get('failures') and not data.get('error'):
                 self._ui_hide()
             return
@@ -541,16 +538,9 @@ class RuntimeEngine:
         self._route_frame(frame)
         if 'composer_slot' in frame and self.view_mode == 'auto':
             self.manual = False
-            if self.composer_strip:
-                self.draw()
-                if not self.visible:
-                    self._ui_show()
-            elif self.visible:
-                self._ui_hide()
         else:
             self.position(frame)
-            if not self.visible:
-                self._ui_show()
+        self.draw()
 
     def _confirm_background_target(self, frames, data):
         # A background window may corroborate an existing read, never select another chat.
@@ -748,6 +738,7 @@ class RuntimeEngine:
                               if value and now-at > 600 else '本地快照')
 
     def reset_account(self):
+        self.fingerprint.reset()
         self.epoch += 1
         self.views.clear()
         self.tails.clear()
@@ -770,7 +761,6 @@ class RuntimeEngine:
         self.quota_caption = '本地快照'
         self.error = None
         self.loading = True
-        self.last_composer_reading = None
         self.reconnecting_thread = None
         self.route_status = '登录状态变化 · 正在重新识别'
         self.cost_key = self.cost = None
@@ -900,41 +890,63 @@ class RuntimeEngine:
                 self.official_at = value.get('observed_at')
         if frames is not None:
             self.accept_frames(frames)
-        if changed:
+        elif changed:
             self.draw()
 
+    def _awaiting_statistics(self):
+        return self.loading or (self.thread is not None and self.reconnecting_thread == self.thread)
+
     def composer_readout(self, snap):
-        verified = self.thread is not None and self.thread == self.load_target and (
-            not self.follow or self.confirmed_thread == self.thread)
-        reconnecting = self.thread is not None and self.thread == self.reconnecting_thread
-        if self.loading or reconnecting:
-            last = self.last_composer_reading
-            if last and last[0] == self.thread and (verified or reconnecting):
-                return (*last[1], True)
-            if last:
-                self.last_composer_reading = None
-                self.composer_dots_started = None
-            return '读取中', '', True
-
+        if self._awaiting_statistics():
+            return None
         speed, total = snap['turn']['speed_value'], snap['session']['total_text']
-        labels = (speed + ' tok/s', '累计 ' + total)
-        if verified and (speed != '--' or total != '—'):
-            self.last_composer_reading = (self.thread, labels)
-        return (*labels, False)
+        prefix = '历史 ' if snap['session'].get('label') == '历史累计' else '累计 '
+        cumulative = prefix + total if total != '—' else ''
+        if speed != '--':
+            return speed + ' tok/s', cumulative
+        if cumulative:
+            return cumulative, ''
+        output = snap['turn'].get('output_text', '—')
+        return ('输出 ' + output, '') if output != '—' else None
 
-    def update_composer_dots(self, waiting):
-        dots = ''
-        if waiting:
-            now = time.monotonic()
-            if self.composer_dots_started is None:
-                self.composer_dots_started = now
-            step = int((now - self.composer_dots_started) / 0.32)
-            dots = ('...', '.', '..')[step % 3]
+    def draw(self):
+        # Both native windows must stay unmapped until their first useful frame.
+        # A queued log update can arrive without a new foreground capture.
+        blocked = (self._awaiting_statistics()
+                   or (self.host and 'composer_slot' in self.host and self.view_mode == 'auto'
+                       and not self.composer_strip))
+        snap = None if blocked else self.hud_snapshot()
+        # Request-only logs may have historical detail but no thread total yet.
+        # Keep an open history usable while the next turn awaits its first sample.
+        history_open = (snap and not snap['composer'] and (self.panel_open or self.view_mode == 'expanded')
+                        and getattr(self.tail, 'requests', None))
+        if not snap or not (snap['composer'] or history_open):
+            self.fingerprint.pending = None
+            if self.visible:
+                self._ui_hide()
         else:
-            self.composer_dots_started = None
-        if dots != self.composer_dots:
-            self.composer_dots = dots
-            self._ui_composer_dots()
+            self._draw_stats(snap)
+            if self.app_active and not self.visible:
+                self._ui_show()
+        state = (self.thread, self.loading)
+        if state != self.last_render:
+            self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
+            self.history = self.history[-30:]
+            self.last_render = state
+
+    def show_overlay(self):
+        self.draw()
+
+    def probe_target(self):
+        if self.loading or getattr(self, '_demo_mode', False):
+            return None
+        return target_for(self.thread, self.tail)
+
+    def probe_action(self, action):
+        if self.closed or not (self.panel_open or self.view_mode == 'expanded'):
+            return
+        self.fingerprint.action(action, self.probe_target())
+        self.draw()
 
     def hud_snapshot(self):
         snap = build_hud_snapshot(
@@ -956,15 +968,20 @@ class RuntimeEngine:
             cost=self.cost if self.tail else None,
         )
         snap['composer'] = self.composer_readout(snap)
+        if not (self.panel_open or self.view_mode == 'expanded'):
+            self.fingerprint.pending = None
+        snap['probe'] = self.fingerprint.view(self.probe_target())
         return snap
 
     def build_status_payload(self, geometry_str=''):
         # Questions and per-request data belong in the panel, not the periodic status files.
         cost_status = None
         if self.cost and self.tail and not self.loading:
-            cost_status = {k: v for k, v in self.cost.items() if k not in ('turn_id', 'rounds', 'current')}
+            cost_status = {k: v for k, v in self.cost.items() if k not in ('turn_id', 'rounds', 'current', 'accounting')}
         return {
             'pid': os.getpid(),
+            'version': VERSION,
+            'parser_version': PARSER_VERSION,
             'thread_id': self.thread,
             'visible_match': self.ever_matched,
             'status': self.status,
@@ -984,6 +1001,7 @@ class RuntimeEngine:
             'display_rate_smoothed': self.performance.get('kind') == 'recorded_lower_bound',
             'recent_two_turn_average': self.recent,
             'displayed_recent_average': self.recent if not self.loading else None,
+            'accounting': (self.cost or {}).get('accounting') if self.tail and not self.loading else None,
             'session_snapshot': self.tail.totals if self.tail else None,
             'snapshot_source': self.tail.snapshot_source if self.tail else None,
             'skin': self.skin,
@@ -1117,6 +1135,7 @@ class RuntimeEngine:
         self.save_preferences()
 
     def shutdown_background(self, manual=False):
+        self.fingerprint.reset()
         self.exit_code = 10 if manual else 0
         self.closed = True
         self.capture_stop.set()
@@ -1271,9 +1290,6 @@ class Widget(RuntimeEngine):
     def _ui_set_title(self, title):
         self.root.title(title)
 
-    def _ui_show(self):
-        self.show_overlay()
-
     def _ui_hide(self):
         self.root.withdraw()
         self.hover = False
@@ -1303,7 +1319,7 @@ class Widget(RuntimeEngine):
         except OSError as exc:
             self.status = '浮窗样式暂时不可用：' + str(exc)
 
-    def show_overlay(self):
+    def _ui_show(self):
         self.root.update_idletasks()
         self.configure_borderless()
         self.native_handle = show_native_overlay(self.root)
@@ -1362,8 +1378,6 @@ class Widget(RuntimeEngine):
             return
         changed = False
         if self.visible and self.app_active:
-            if self.composer_strip and not self.panel_open and self.composer_dots_started is not None:
-                self.update_composer_dots(True)
             point = self.desktop_colors.cursor()
             x, y = self.root.winfo_x(), self.root.winfo_y()
             allowed = {int(self.host['hwnd'])} if self.host else set()
@@ -1444,7 +1458,7 @@ class Widget(RuntimeEngine):
         if self.loading:
             if needs_chat_selection(feedback):
                 return '待选对话'
-            return '读取超时' if feedback and '超时' in feedback else '读取中'
+            return '读取超时' if feedback and '超时' in feedback else ''
         if self.tail and self.tail.read_warning:
             return '记录不全'
         if self.rate is None:
@@ -1468,17 +1482,13 @@ class Widget(RuntimeEngine):
             self.root.geometry(f'{width}x{height}+{x}+{y}')
         self.width, self.height = width, height
 
-    def _ui_composer_dots(self):
-        self.canvas.itemconfigure('composer-dots', text=self.composer_dots)
-
     def _draw_composer_strip(self, strip, snap):
         self.logical_width, self.logical_height = strip.logical_width, strip.height
         self.render_scale = self.canvas.ui_scale = strip.scale
         self._place_composer((strip.x, strip.y), *strip.size)
-        speed, total, waiting = snap['composer']
+        speed, total = snap['composer']
         if strip.logical_width != strip.wide:
             total = ''
-        self.update_composer_dots(waiting)
         bg = self.composer_background
         paint = ('composer', strip.logical_width, strip.scale, bg, speed, total, strip.x, strip.y)
         previous = getattr(self, 'last_paint', None)
@@ -1505,8 +1515,6 @@ class Widget(RuntimeEngine):
         self.canvas.create_text(speed_x, h/2, text=speed, font=font, fill=primary, anchor='w', tags=hit+('composer-speed',))
         if strip.logical_width == strip.wide:
             self.canvas.create_text(total_x, h/2, text=total, font=font, fill=secondary, anchor='w', tags=hit+('composer-total',))
-        self.canvas.create_text(strip.dots_x, h/2, text=self.composer_dots, font=font, fill=secondary, anchor='w',
-                                tags=hit+('composer-dots',))
         self.last_paint = paint
 
     def _text_height(self, value, size, width, bold=False):
@@ -1515,18 +1523,11 @@ class Widget(RuntimeEngine):
         box = self._measure_canvas.bbox(self._measure_text)
         return box[3]-box[1]+2 if box else 0
 
-    def draw(self):
-        snap = self.hud_snapshot()
-        state = (self.thread, self.loading)
-        if state != self.last_render:
-            self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
-            self.history = self.history[-30:]
-            self.last_render = state
+    def _draw_stats(self, snap):
         strip = self.composer_strip
         if strip and not self.panel_open:
             self._draw_composer_strip(strip, snap)
             return
-        self.update_composer_dots(False)
         minimal = self.minimal and not strip and not self.panel_open
         compact_view = self.compact and not strip
         full = not minimal and not compact_view
@@ -1566,6 +1567,9 @@ class Widget(RuntimeEngine):
                                                  lambda text, space: self._text_height(text, 11, space), self.round_browser)
             note_height = max(14, self._text_height(cost['note'], 10, available))
             base_height = 236 + 24*len(windows) + self.detail_heading_height + 17 + self.amount_height + 2 + self.cost_detail.height + 14 + note_height + 14
+            self.probe_top = base_height + self.feedback_height - 6
+            self.probe_heights = [self._text_height(line, 11, available) + 3 for line in snap['probe'].lines]
+            base_height += 32 + sum(self.probe_heights)
         self.logical_height = base_height + self.feedback_height
         self.render_scale = effective_scale(self.scale, self.logical_width, self.logical_height, self.host)
         if strip:
@@ -1591,6 +1595,7 @@ class Widget(RuntimeEngine):
             self.loading,
             status,
             speed,
+            snap['composer'],
             average,
             feedback,
             usage,
@@ -1598,6 +1603,7 @@ class Widget(RuntimeEngine):
             snap['quota_caption'],
             tuple(snap['cost'].get(k) for k in ('turn', 'session', 'fx_date', 'note')),
             (self.cost_scope, self.cost_detail) if full else None,
+            snap['probe'] if full else None,
             snap['header']['model'],
             snap['header']['chat_title'],
             snap['header']['full_title'],
@@ -1689,9 +1695,12 @@ class Widget(RuntimeEngine):
         w = self.logical_width
         top, step = (30, 5) if minimal else (36, 6)
         top += self.detail_heading_height
-        step = max(1, min(step, (w - 82) // digit_cells(value)))
-        end = digits(self.canvas, 16, top, value, step, ink['fg'])
-        self.text(end + 4, top + 7 * step + 1, 'tok/s', 12, ink['muted'], anchor='sw', mono=True)
+        if value == '--' and snap['composer']:
+            self.text(16, top, snap['composer'][0], 18, ink['fg'], bold=True)
+        else:
+            step = max(1, min(step, (w - 82) // digit_cells(value)))
+            end = digits(self.canvas, 16, top, value, step, ink['fg'])
+            self.text(end + 4, top + 7 * step + 1, 'tok/s', 12, ink['muted'], anchor='sw', mono=True)
         y = (74 if minimal else 90) + self.detail_heading_height
         self.text(16, y, '近 2 轮均速', 11, ink['muted'])
         self.text(
@@ -1714,7 +1723,7 @@ class Widget(RuntimeEngine):
         self.text(16, 164 + dy, f"推理 {snap['turn']['reasoning_badge']}", 10, usage['muted'])
 
         col2 = w // 2 + 4
-        self.text(col2, 122 + dy, '对话累计', 11, usage['muted'])
+        self.text(col2, 122 + dy, snap['session']['label'], 11, usage['muted'])
         self.text(col2, 138 + dy, values[1], 19, usage['fg'], bold=True, mono=True)
         self.text(col2, 164 + dy, f"缓存命中 {snap['session']['cache_hit_text']}", 10, usage['muted'])
 
@@ -1773,6 +1782,22 @@ class Widget(RuntimeEngine):
         self.text(16, basis_y, basis, 10, ink['muted'])
         if cost['note']:
             self.text(16, basis_y+14, cost['note'], 10, ink['muted'], width=w-32)
+        panel = snap['probe']
+        y = self.probe_top
+        self.canvas.create_line(16, y, w-16, y, fill=ink['dim'])
+        self.text(16, y+10, panel.title, 11, ink['fg'], bold=True)
+        right = w-16
+        for action, label in reversed(panel.buttons):
+            tags = ('button-' + action,)
+            left = right - (66 if len(label) > 2 else 42)
+            fill = ink['dim'] if self.hover_button == action else ink['bg']
+            self.canvas.create_rectangle(left, y+5, right, y+27, fill=fill, outline=ink['dim'], tags=tags)
+            self.text((left+right)/2, y+16, label, 11, ink['accent'], anchor='center', tags=tags)
+            right = left-6
+        y += 32
+        for line, height in zip(panel.lines, self.probe_heights):
+            self.text(16, y, line, 11, ink['muted'], width=w-32)
+            y += height
 
     def drag_start(self, event):
         tags = self.canvas.gettags('current')
@@ -1857,7 +1882,9 @@ class Widget(RuntimeEngine):
                 hits = self.canvas.find_overlapping(event.x, event.y, event.x, event.y)
                 if hits and 'button-' + self._pressed_button in self.canvas.gettags(hits[-1]):
                     action = self._pressed_button
-                    if action.startswith('cost-round-'):
+                    if action.startswith('probe-'):
+                        click = lambda: self.probe_action(action)
+                    elif action.startswith('cost-round-'):
                         click = lambda: self.navigate_cost_rounds(action)
                     else:
                         click = self.button_actions.get(action)

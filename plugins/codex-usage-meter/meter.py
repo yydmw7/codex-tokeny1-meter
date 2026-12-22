@@ -18,12 +18,13 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
+from itertools import groupby
+from ledger import FIELDS, belongs_to_rollout, difference, reconcile, timestamp, usage, zero
 from pricing import model_key
 
-VERSION = "0.21.2"
-PARSER_VERSION = "4"
+VERSION = "0.23.0"
+PARSER_VERSION = "5"
 ROOT = Path(__file__).resolve().parent
-FIELDS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 UTC = timezone.utc
 INDEX_EVENTS = (b'"token_count"', b'"thread_settings_applied"', b'"model_reroute"',
                 b'"task_started"', b'"turn_started"')
@@ -74,12 +75,17 @@ class Meter:
             CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
             CREATE INDEX IF NOT EXISTS events_pair ON events(pair,kind);
             CREATE TABLE IF NOT EXISTS event_files(id TEXT,file TEXT,PRIMARY KEY(id,file));
-            INSERT OR IGNORE INTO event_files SELECT id,file FROM events;
+            CREATE TABLE IF NOT EXISTS samples(file TEXT, id TEXT, session TEXT, turn TEXT, ts TEXT,
+              model TEXT, project TEXT, kind TEXT, amount TEXT, reported TEXT, reliable INTEGER,
+              PRIMARY KEY(file,id));
+            CREATE INDEX IF NOT EXISTS samples_turn ON samples(session,turn,ts);
             CREATE TABLE IF NOT EXISTS limits(bucket TEXT PRIMARY KEY, ts TEXT, value TEXT);
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
         """)
         if 'turn' not in {r[1] for r in self.db.execute('PRAGMA table_info(events)')}:
             self.db.execute("ALTER TABLE events ADD COLUMN turn TEXT DEFAULT ''")
+        if 'integrity' not in {r[1] for r in self.db.execute('PRAGMA table_info(events)')}:
+            self.db.execute("ALTER TABLE events ADD COLUMN integrity TEXT DEFAULT 'unknown'")
         self.db.execute("CREATE INDEX IF NOT EXISTS events_turn ON events(session,turn,kind)")
         self.db.commit()
         self.status = {"scanning": False, "scanned_at": None, "files": 0, "errors": []}
@@ -87,8 +93,9 @@ class Meter:
     def _consume(self, obj, state, file):
         typ, p = obj.get("type"), obj.get("payload") or {}
         ts = obj.get("timestamp")
-        if typ == "session_meta":
-            state.update(session=p.get("id", state["session"]), project=p.get("cwd") or "未知项目")
+        if not belongs_to_rollout(state, obj):
+            if state.get("owner"):
+                state["session"] = state["owner"]
             return
         if p.get("thread_id") and p["thread_id"] != state["session"]:
             return
@@ -112,135 +119,220 @@ class Meter:
                 state["model"] = report_model(p.get("to_model")) or state["model"]
             return
         explicit_model = report_model(p.get("model") or p.get("model_id"))
-        if typ == "event_msg" and p.get("type") == "token_count":
-            limit = p.get("rate_limits")
-            if isinstance(limit, dict) and ts:
-                bucket = str(limit.get("limit_id") or "codex")
-                self.db.execute("""INSERT INTO limits VALUES(?,?,?) ON CONFLICT(bucket) DO UPDATE
-                  SET ts=excluded.ts,value=excluded.value WHERE excluded.ts>limits.ts""",
-                                (bucket, ts, json.dumps(limit)))
-            info = p.get("info") or {}
-            if not info.get("total_token_usage") or not ts:
+        turn = p.get('turn_id') or state.get('turn', 'unknown')
+        fork = state.get('fork') and not state.get('parent')
+        reported = None
+        reliable = True
+        at = timestamp(ts)
+        if at is None:
+            raise ValueError('invalid event time')
+        if typ == 'event_msg' and p.get('type') == 'token_count':
+            limit = p.get('rate_limits')
+            if isinstance(limit, dict):
+                bucket = str(limit.get('limit_id') or 'codex')
+                limits = state.setdefault('limits', {})
+                if bucket not in limits or at >= limits[bucket][0]:
+                    limits[bucket] = [at, ts, limit]
+            info = p.get('info') or {}
+            if not info.get('total_token_usage'):
                 return
-            total = counts(info["total_token_usage"])
-            first_observation = not state.get("prev")
-            prev = state.get("prev") or dict.fromkeys(FIELDS, 0)
-            # Cumulative counters may restart after compaction or server reconnection.
-            if total["total_tokens"] < prev["total_tokens"]:
-                usage = counts(info.get("last_token_usage"))
-                state["resets"] = state.get("resets", 0) + 1
-            elif first_observation and info.get("last_token_usage"):
-                # An imported/forked log may start with a nonzero inherited baseline.
-                usage = counts(info["last_token_usage"])
-            else:
-                usage = {k: max(0, total[k] - prev[k]) for k in FIELDS}
-            state["prev"] = total
-            turn = p.get("turn_id") or state.get("turn", "unknown")
-            if state.get("canonical_turn") == turn:
+            total = counts(info['total_token_usage'])
+            if at < state.get('native_at', 0):
                 return
-            if self.db.execute("SELECT 1 FROM events WHERE session=? AND turn=? AND kind='request' LIMIT 1",
-                               (state['session'], turn)).fetchone():
+            prev = state.get('prev')
+            state.update(prev=total, native_at=at)
+            if prev == total:
                 return
-            if not usage["total_tokens"]:
+            if not prev and fork:
+                # No independent work can be proven from a fork's first snapshot.
+                state['baseline'] = total
                 return
-            # Inherited legacy history keeps timestamps; exclude the new fork ID from the key.
-            model = explicit_model or report_model(info.get("model") or info.get("model_id")) or state["model"]
-            event_id = "legacy:" + digest([ts, model, total, usage])
-            kind = "legacy"
-        elif typ == "token_usage_record" and p.get("usage") and ts:
-            # A single routed request does not change the model selected for later requests.
-            model = explicit_model or state["model"]
-            usage = counts(p["usage"])
-            total = counts(p.get("thread_token_usage") or p["usage"])
-            response = p.get("response_id")
-            event_id = "request:" + (str(response) if response else digest([ts, usage, p.get("turn_id")]))
-            kind = "request"
-            turn = p.get("turn_id") or state.get("turn", "unknown")
-            state["canonical_turn"] = turn
-            # App notifications and request records can use different cumulative baselines.
-            # Prefer canonical per-request usage for the entire turn, rather than adding both.
-            self.db.execute("DELETE FROM event_files WHERE id IN (SELECT id FROM events WHERE session=? AND turn=? AND kind='legacy')",
-                            (state['session'],turn))
-            self.db.execute("DELETE FROM events WHERE session=? AND turn=? AND kind='legacy'", (state['session'],turn))
+            sample = difference(total, prev) if prev else None
+            if sample is None:
+                last = info.get('last_token_usage')
+                if not last and (prev or fork):
+                    return
+                sample = counts(last or total)
+                reliable = not prev and sample == total
+            if info.get('last_token_usage'):
+                reliable &= sample['total_tokens'] == counts(info['last_token_usage'])['total_tokens']
+            if not sample['total_tokens']:
+                return
+            model = explicit_model or report_model(info.get('model') or info.get('model_id')) or state['model']
+            event_id = 'legacy:' + digest([state['session'], turn, total, sample])
+            kind = 'legacy'
+        elif typ == 'token_usage_record':
+            sample = usage(p.get('usage'))
+            if sample is None:
+                raise ValueError('missing or invalid usage')
+            model = explicit_model or state['model']
+            reported = usage(p.get('turn_token_usage'))
+            checkpoint = usage(p.get('thread_token_usage'))
+            if checkpoint and at >= state.get('checkpoint_at', 0):
+                state.update(checkpoint=checkpoint, checkpoint_at=at)
+            response = p.get('response_id')
+            reliable = bool(response) and (not p.get('turn_token_usage') or reported is not None)
+            event_id = 'request:' + (str(response) if response else digest([state['session'], ts, sample, turn]))
+            kind = 'request'
         else:
             return
-        try:
-            datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            return
-        pair = digest([state["session"], total])
-        self.db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (event_id, file, state["session"], ts, model, state["project"], kind, pair,
-                         *(usage[k] for k in FIELDS), turn))
-        self.db.execute("INSERT OR IGNORE INTO event_files VALUES(?,?)", (event_id, file))
+        self.dirty.add((state['session'], turn))
+        self.db.execute("""INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(file,id) DO UPDATE SET reliable=0 WHERE samples.amount<>excluded.amount""",
+            (file, event_id, state['session'], turn, ts, model, state['project'], kind,
+             json.dumps(sample), json.dumps(reported) if reported else None, int(reliable)))
+
+    def _materialize(self, rebuild):
+        """Reconcile before applying any date/model filters. Keep the underlying evidence per file."""
+        db = self.db
+        if rebuild:
+            db.execute('DELETE FROM events')
+            groups = db.execute('SELECT * FROM samples ORDER BY session,turn,ts,rowid')
+        else:
+            if not self.dirty:
+                return
+            db.executemany('DELETE FROM events WHERE session=? AND turn=?', self.dirty)
+            groups = (row for key in sorted(self.dirty) for row in db.execute(
+                'SELECT * FROM samples WHERE session=? AND turn=? ORDER BY ts,rowid', key))
+        for (sid, turn), records in groupby(groups, key=lambda r: (r['session'], r['turn'])):
+            unique = {}
+            reported = None
+            conflict = False
+            for r in records:
+                prev = unique.setdefault(r['id'], r)
+                conflict |= prev['amount'] != r['amount']
+                if r['reported']:
+                    checkpoint = json.loads(r['reported'])
+                    if not reported or checkpoint['total_tokens'] >= reported['total_tokens']:
+                        reported = checkpoint
+            requests, snapshots = [], []
+            exact, fallback = zero(), zero()
+            for r in unique.values():
+                amount = json.loads(r['amount'])
+                bucket, items = (exact, requests) if r['kind'] == 'request' else (fallback, snapshots)
+                items.append((r, amount))
+                for field in FIELDS:
+                    bucket[field] += amount[field]
+            selected = requests or snapshots
+            quality = 'aggregate'
+            if requests:
+                best, partial = reconcile(exact, reported, fallback, all(r['reliable'] for r, _ in snapshots))
+                quality = 'partial' if conflict or partial or not all(r['reliable'] for r, _ in requests) else 'complete'
+                if best != exact:
+                    # Only the unaccounted delta is provisional. Never invent a request or a price.
+                    anchor = snapshots[-1][0] if best is fallback else requests[-1][0]
+                    selected.append((dict(anchor, kind='pending', model='未知模型',
+                                          id='pending:' + digest([sid, turn])), difference(best, exact)))
+            db.executemany("""INSERT OR IGNORE INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ((r['id'], r['file'], sid, r['ts'], r['model'], r['project'], r['kind'], '',
+                  *(amount[k] for k in FIELDS), turn, quality) for r, amount in selected))
+
+    def _scan_file(self, path, old):
+        key = str(path)
+        with path.open('rb') as stream:
+            stat = os.fstat(stream.fileno())
+            state = json.loads(old['state']) if old else {}
+            same = old and state.get('inode') == stat.st_ino
+            if same and old['size'] == stat.st_size and old['mtime'] == stat.st_mtime_ns:
+                return False, False
+            offset, invalid = 0, 0
+            if same and stat.st_size > old['size']:
+                # Detect replacement or truncate-and-regrow between scans.
+                stream.seek(max(0, old['offset'] - 1024))
+                if hashlib.sha256(stream.read(min(1024, old['offset']))).hexdigest() == state.get('edge'):
+                    offset, invalid = old['offset'], old['errors']
+            rewritten = bool(old and not offset)
+            if not offset:
+                self.db.execute('DELETE FROM samples WHERE file=?', (key,))
+                state = dict(session=path.stem, model='未知模型', project='未知项目', inode=stat.st_ino)
+            stream.seek(offset)
+            while offset < stat.st_size:
+                line = stream.readline(stat.st_size - offset)
+                if not line.endswith(b'\n'):
+                    break
+                offset = stream.tell()
+                head = line[:220]
+                if not any(t in head for t in (b'"session_meta"', b'"turn_context"', b'"token_usage_record"', b'"event_msg"')):
+                    continue
+                if b'"event_msg"' in head and not any(t in line[:400] for t in INDEX_EVENTS):
+                    continue
+                try:
+                    self._consume(json.loads(line), state, key)
+                except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                    invalid += 1
+            stream.seek(max(0, offset - 1024))
+            state['edge'] = hashlib.sha256(stream.read(min(1024, offset))).hexdigest()
+        self.db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)',
+                        (key, offset, stat.st_size, stat.st_mtime_ns, json.dumps(state), invalid))
+        return True, rewritten
 
     def scan(self):
         with self.lock:
-            self.status["scanning"] = True
-            errors = []
-            changed = 0
-            paths = []
-            for folder in ("sessions", "archived_sessions"):
-                root = self.home / folder
-                if root.is_dir():
-                    paths.extend(root.rglob("*.jsonl"))
-            if not paths:
-                errors.append("未发现本地会话日志；云端或其他电脑的会话不在此范围内。")
+            self.status['scanning'] = True
             try:
-                # Opening the HUD alone must not invalidate an existing report index.
-                parser = self.db.execute("SELECT value FROM meta WHERE key='parser_version'").fetchone()
-                if paths and (not parser or parser[0] != PARSER_VERSION):
-                    with self.db:
-                        for table in ('events', 'event_files', 'files'):
-                            self.db.execute(f'DELETE FROM {table}')
-                        self.db.execute("INSERT OR REPLACE INTO meta VALUES('parser_version',?)", (PARSER_VERSION,))
-                for path in paths:
-                    key = str(path)
-                    try:
-                        stat = path.stat()
-                        old = self.db.execute("SELECT * FROM files WHERE path=?", (key,)).fetchone()
-                        if old and old["size"] == stat.st_size and old["mtime"] == stat.st_mtime_ns:
-                            continue
-                        state = {"session": path.stem, "model": "未知模型", "project": "未知项目"}
-                        offset, invalid = 0, 0
-                        if old and stat.st_size >= old["size"] and stat.st_size > old["offset"]:
-                            offset, state, invalid = old["offset"], json.loads(old["state"]), old["errors"]
-                        elif old:
-                            self.db.execute("DELETE FROM event_files WHERE file=?", (key,))
-                            self.db.execute("DELETE FROM events WHERE id NOT IN (SELECT id FROM event_files)")
-                        with path.open("rb") as stream:
-                            stream.seek(offset)
-                            while True:
-                                start = stream.tell()
-                                line = stream.readline()
-                                if not line:
-                                    break
-                                if not line.endswith(b"\n"):
-                                    stream.seek(start)  # Do not swallow a partially written JSON line.
-                                    break
-                                offset = stream.tell()
-                                # Most bytes are prompts/tool results. Never retain their contents.
-                                head = line[:220]
-                                if not any(t in head for t in (b'"session_meta"', b'"turn_context"', b'"token_usage_record"', b'"event_msg"')):
-                                    continue
-                                if b'"event_msg"' in head and not any(t in line[:400] for t in INDEX_EVENTS):
-                                    continue
-                                try:
-                                    self._consume(json.loads(line), state, key)
-                                except (ValueError, TypeError, AttributeError, OverflowError):
-                                    invalid += 1
-                        self.db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)",
-                                        (key, offset, stat.st_size, stat.st_mtime_ns, json.dumps(state), invalid))
-                        self.db.commit()
-                        changed += 1
-                    except OSError as exc:
-                        errors.append(f"无法读取 {path.name}: {type(exc).__name__}")
-                invalid = self.db.execute("SELECT COALESCE(SUM(errors),0) FROM files").fetchone()[0]
-                self.status.update(scanned_at=now(), files=len(paths), changed_files=changed,
-                                   malformed_records=invalid, errors=errors[:20])
+                with self.db:
+                    self.db.execute('BEGIN IMMEDIATE')
+                    return self._scan_locked()
             finally:
-                self.status["scanning"] = False
-            return dict(self.status)
+                self.status['scanning'] = False
+
+    def _scan_locked(self):
+        errors, paths = [], {}
+        self.dirty = set()
+        for folder in ('sessions', 'archived_sessions'):
+            root = self.home / folder
+            for base, _, files in os.walk(root, onerror=errors.append):
+                for name in files:
+                    if name.lower().endswith('.jsonl'):
+                        path = Path(base) / name
+                        paths[str(path)] = path
+        errors = [str(e) for e in errors if not isinstance(e, FileNotFoundError)]
+        parser = self.db.execute("SELECT value FROM meta WHERE key='parser_version'").fetchone()
+        upgrade = not parser or parser[0] != PARSER_VERSION
+        old = {r['path']: r for r in self.db.execute('SELECT * FROM files')}
+        removed = set(old) - paths.keys()
+        if not paths and not any((self.home / f).is_dir() for f in ('sessions','archived_sessions')):
+            errors.append('未发现会话目录，暂时保留已有索引。')
+        if upgrade and errors and old:
+            raise OSError('无法安全重建索引：' + errors[0])
+        if upgrade:
+            for table in ('events', 'samples', 'files', 'event_files'):
+                self.db.execute(f'DELETE FROM {table}')
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES('parser_version',?)", (PARSER_VERSION,))
+            old.clear()
+        changed = 0
+        rebuild = upgrade
+        for key, path in paths.items():
+            self.db.execute('SAVEPOINT source')
+            try:
+                updated, rewritten = self._scan_file(path, old.get(key))
+                changed += int(updated)
+                rebuild |= rewritten
+            except OSError as exc:
+                self.db.execute('ROLLBACK TO source')
+                if upgrade:
+                    raise
+                errors.append(f'无法读取 {path.name}: {type(exc).__name__}')
+            finally:
+                self.db.execute('RELEASE source')
+        if errors:
+            removed.clear()  # An incomplete traversal cannot establish deletion.
+        for key in removed:
+            self.db.execute('DELETE FROM samples WHERE file=?', (key,))
+            self.db.execute('DELETE FROM files WHERE path=?', (key,))
+        self._materialize(rebuild or bool(removed))
+        if changed or removed or upgrade:
+            self.db.execute('DELETE FROM limits')
+            for row in self.db.execute('SELECT state FROM files'):
+                for bucket, (_, ts, value) in json.loads(row[0]).get('limits', {}).items():
+                    self.db.execute("""INSERT INTO limits VALUES(?,?,?) ON CONFLICT(bucket) DO UPDATE
+                      SET ts=excluded.ts,value=excluded.value WHERE julianday(excluded.ts)>julianday(limits.ts)""",
+                                    (bucket, ts, json.dumps(value)))
+        invalid, pending = self.db.execute('SELECT COALESCE(SUM(errors),0),COUNT(*) FILTER (WHERE offset<size) FROM files').fetchone()
+        self.status.update(scanning=False, scanned_at=now(), files=len(paths), changed_files=changed,
+                           removed_files=len(removed), parser_version=PARSER_VERSION, rebuilt=upgrade,
+                           pending_files=pending, malformed_records=invalid, errors=errors[:20])
+        return dict(self.status)
 
     def report(self, start=None, end=None, offset=480, model=None, project=None):
         if not -840 <= int(offset) <= 840:
@@ -261,6 +353,13 @@ class Meter:
         with self.lock:
             rows = [dict(r) for r in self.db.execute("SELECT * FROM events WHERE " + " AND ".join(where), args)]
             limits = [dict(r) for r in self.db.execute("SELECT * FROM limits ORDER BY bucket")]
+            origins = {}
+            for source in self.db.execute('SELECT state FROM files'):
+                state = json.loads(source[0])
+                if state.get('fork') or state.get('parent'):
+                    current = origins.get(state['session'], {})
+                    if state.get('checkpoint_at', state.get('native_at', 0)) >= current.get('checkpoint_at', current.get('native_at', 0)):
+                        origins[state['session']] = state
             coverage = dict(self.db.execute("SELECT MIN(ts) first,MAX(ts) last,COUNT(*) records FROM events").fetchone())
             official = self.db.execute("SELECT value FROM meta WHERE key='official'").fetchone()
             options = {col: [r[0] for r in self.db.execute(f"SELECT DISTINCT {col} FROM events ORDER BY {col}")]
@@ -270,7 +369,7 @@ class Meter:
 
         def aggregate(dest, key, row):
             item = dest.setdefault(key, {"name": key, "requests": 0, **dict.fromkeys(FIELDS, 0)})
-            item["requests"] += 1
+            item["requests"] += int(row["kind"] != "pending")
             for field in FIELDS:
                 item[field] += row[field]
 
@@ -282,11 +381,29 @@ class Meter:
             aggregate(models, row["model"], row)
             aggregate(projects, row["project"], row)
             aggregate(sessions, row["session"], row)
-            sessions[row["session"]].update(model=row["model"], project=row["project"])
+            entry = sessions[row['session']]
+            if row['kind'] != 'pending' or 'model' not in entry:
+                entry.update(model=row['model'], project=row['project'])
+            if 'integrity' not in entry or row['integrity'] == 'partial' or entry['integrity'] == 'complete':
+                entry['integrity'] = row['integrity']
+        for sid, item in sessions.items():
+            origin = origins.get(sid, {})
+            item['scope'] = 'subagent' if origin.get('parent') else 'branch' if origin.get('fork') else 'thread'
+            if item['scope'] == 'branch':
+                item['branch_added_tokens'] = item['total_tokens']
+                history = origin.get('checkpoint') or origin.get('prev')
+                item['history_total_tokens'] = history['total_tokens'] if history else None
+        turns = {(r['session'], r['turn']): r['integrity'] for r in rows}
+        integrity = {q: sum(v == q for v in turns.values()) for q in ('complete','partial','aggregate','unknown')}
+        uncertain = any(self.status.get(k) for k in ('errors','malformed_records','pending_files'))
+        integrity.update(status='partial' if uncertain or integrity['partial'] else
+                         'unknown' if not rows or integrity['unknown'] else
+                         'aggregate' if integrity['aggregate'] else 'complete',
+                         provisional_tokens=sum(r['total_tokens'] for r in rows if r['kind'] == 'pending'))
         for n in range((last-first).days+1):
             day = (first + timedelta(days=n)).isoformat()
             daily.setdefault(day, {"name": day, "requests": 0, **dict.fromkeys(FIELDS, 0)})
-        totals.update(requests=len(rows), sessions=len(sessions),
+        totals.update(requests=sum(r["kind"] != "pending" for r in rows), sessions=len(sessions),
                       cache_hit_percent=round(100*totals["cached_input_tokens"]/totals["input_tokens"], 2) if totals["input_tokens"] else None)
         normalized_limits = []
         for raw in limits:
@@ -299,10 +416,10 @@ class Meter:
                 "totals": totals, "daily": [daily[k] for k in sorted(daily)], "models": ranked(models),
                 "projects": ranked(projects), "sessions": ranked(sessions), "options": options,
                 "log_limits": normalized_limits, "official": json.loads(official[0]) if official else None,
-                "coverage": coverage, "scan": dict(self.status),
+                "coverage": coverage, "scan": dict(self.status), "integrity": integrity,
                 "notes": ["仅统计已落盘的本机会话；缺失或迁移前日志无法重建。",
                           "缓存输入包含于输入，推理包含于输出；总量不重复相加。",
-                          "同一轮次优先逐次请求记录；legacy 只补充无逐次记录的轮次，可能存在历史误差。",
+                          "逐轮对账。缺口单列为暂估用量，不增加请求次数。仅有快照时次数为估计。分支仅汇总新增用量，历史累计不参与求和。",
                           "本机 token 与账户额度/官方总量口径独立，不能换算剩余 token 或账单。"],
                 "sources": {kind: sum(r["kind"] == kind for r in rows) for kind in ("request", "legacy")}}
 

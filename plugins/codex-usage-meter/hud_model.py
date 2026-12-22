@@ -271,7 +271,7 @@ def classify_status(error, notice, loading, feedback, tail, rate, performance_ki
             return 'loading', '待选对话', 'warn'
         if feedback.get('level') == 'timeout':
             return 'timeout', '读取超时', 'warn'
-        return 'loading', '读取中', 'info'
+        return 'loading', '', 'info'
     if tail and getattr(tail, 'read_warning', None):
         return 'warning', '记录不全', 'warn'
     if rate is None:
@@ -464,6 +464,7 @@ def build_hud_snapshot(
             sparkline=sparkline,
         ),
         session=dict(
+            label='历史累计' if getattr(tail, 'forked_from', None) else '对话累计',
             total_tokens=sess_total,
             total_text=compact_tokens(sess_total),
             input_tokens=sess_input,
@@ -577,7 +578,7 @@ class DetailLayout:
 
 
 def detail_layout(quota_count, has_feedback, has_sparkline, *, model_height=14, title_height=18,
-                  amount_height=18, note_height=14, breakdown_height=0):
+                  amount_height=18, note_height=14, breakdown_height=0, footer_height=0):
     title_top = 12 + max(22, model_height + 6) + 4
     header_bottom = title_top + title_height + 8
     # Heading, speed, metric tiles, optional history, and spacing to the divider.
@@ -589,7 +590,7 @@ def detail_layout(quota_count, has_feedback, has_sparkline, *, model_height=14, 
     note_top = basis_top + 14
     content_bottom = note_top + note_height
     feedback_top = content_bottom + 6
-    height = (feedback_top + 28 if has_feedback else content_bottom) + 14
+    height = (feedback_top + 28 if has_feedback else content_bottom) + 14 + footer_height
     return DetailLayout(title_top, header_bottom, session_divider, quota_heading, cost_heading,
                         detail_top, basis_top, note_top, feedback_top, height)
 

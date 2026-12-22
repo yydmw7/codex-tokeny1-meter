@@ -41,9 +41,11 @@ def _sample_telemetry():
     def iso(offset):
         return datetime.fromtimestamp(base + offset, timezone.utc).isoformat().replace('+00:00', 'Z')
 
-    t.consume(dict(type='turn_context', timestamp=iso(0), payload=dict(model='gpt-5.4')))
+    t.consume(dict(type='turn_context', timestamp=iso(0), payload=dict(model='gpt-6.3-astra')))
     for ident, sec, dur_ms, out_tok, reas_tok, in_tok in rates:
         t.consume(dict(type='event_msg', timestamp=iso(sec), payload=dict(type='task_started', turn_id=ident)))
+        t.consume(dict(type='turn_context', timestamp=iso(sec), payload=dict(
+            turn_id=ident, model='gpt-6.3-astra', effort='high')))
         t.consume(
             dict(
                 type='token_usage_record',
@@ -165,7 +167,7 @@ def verify_qt():
             def capture(key, skin, mode, hover=False, active=False, quota=None, error=None):
                 w.set_skin(skin)
                 w.error = error
-                w.loading = bool(error)
+                w.loading = False  # Exercise the warning banner with available statistics.
                 w.tail.active = active
                 w.performance = {
                     'kind': 'recorded_lower_bound' if active else 'completed_turn',
@@ -193,7 +195,8 @@ def verify_qt():
             capture('frosted_compact', 'frosted', 'compact', hover=False, quota=low_quota)
 
             # Compose high-DPI dark + light presentation canvas (2x retina, zero overlaps)
-            W, H = 2360, 1460
+            below = 290 + max(captures[k].height for k in ('obsidian_expanded', 'frosted_expanded'))
+            W, H = 2360, max(below + 80 + captures['obsidian_alert'].height, 590 + captures['forest_expanded'].height)
             split_x = 1560
             dark_panel = _make_grid_backdrop(split_x, H, dark=True)
             light_panel = _make_grid_backdrop(W - split_x, H, dark=False)
@@ -212,18 +215,19 @@ def verify_qt():
                 img = captures[key]
                 sheet.alpha_composite(img, (x, y + 32))
 
-            draw.text((48, 28), 'Codex TokenY1 浮窗 HUD v0.15 · 暗色桌面预览', font=font_title, fill=(241, 245, 249, 255))
+            from meter import VERSION
+            draw.text((48, 28), f'Codex TokenY1 浮窗 HUD v{VERSION} · 暗色桌面预览', font=font_title, fill=(241, 245, 249, 255))
             paste_card('obsidian_pill_idle', '常驻极简胶囊 · 磨砂暗夜（静息默认态）', 48, 80, dark=True)
             paste_card('obsidian_pill_live', '常驻极简胶囊 · 实时生成脉冲态', 640, 80, dark=True)
             paste_card('obsidian_expanded', '悬停 / 点击展开 · 完整面板（本轮 / 累计分组 + 速率走势 + 重置倒计时）', 48, 218, dark=True)
-            paste_card('obsidian_alert', '读取异常可点击重读横幅（直接左键触发重读）', 48, 1088, dark=True)
+            paste_card('obsidian_alert', '读取异常可点击重读横幅（直接左键触发重读）', 48, below, dark=True)
             paste_card('obsidian_compact', '双击切换 · 常驻精简速率卡', 804, 218, dark=True)
             paste_card('forest_expanded', '森林像素主题（保留复古点阵数字）', 804, 520, dark=True)
 
             draw.text((split_x + 48, 28), '浅色桌面 · 凝霜浅雾 & 低额度预警', font=font_title, fill=(15, 23, 42, 255))
             paste_card('frosted_pill', '常驻极简胶囊 · 凝霜浅雾', split_x + 48, 80, dark=False)
             paste_card('frosted_expanded', '悬停展开 · 凝霜浅雾完整面板', split_x + 48, 218, dark=False)
-            paste_card('frosted_compact', '低额度红黄预警 · 精简速率卡', split_x + 48, 1088, dark=False)
+            paste_card('frosted_compact', '低额度红黄预警 · 精简速率卡', split_x + 48, below, dark=False)
 
             output = workspace / 'dist' / 'ui-preview.png'
             output.parent.mkdir(exist_ok=True)
@@ -244,8 +248,6 @@ def verify_tk_fallback():
                 w.root.after_cancel(timer)
             w.host = dict(hwnd=101, x=-4000, y=100, width=1800, height=1100, work=[-4000, 100, -2200, 1200])
             w.position(w.host)
-            w.show_overlay()
-            w.root.update()
             w.app_active = True
             w.loading = False
             w.tail = SimpleNamespace(
@@ -264,6 +266,8 @@ def verify_tk_fallback():
             w.total = 1298000
             w.recent = {'tokens_per_second': 36.8}
             w.windows = [dict(window_minutes=300, remaining_percent=68), dict(window_minutes=10080, remaining_percent=81)]
+            w.show_overlay()
+            w.root.update()
             cases = 0
             for skin in ('obsidian', 'frosted', 'transparent', 'cream', 'forest'):
                 w.set_skin(skin)
@@ -275,7 +279,16 @@ def verify_tk_fallback():
                     w.root.update_idletasks()
                     assert (w.root.winfo_width(), w.root.winfo_height()) == (w.width, w.height)
                     cases += 1
-            return dict(tk_fallback_cases=cases)
+            w.thread = 'demo-session'
+            w.tail = _sample_telemetry()
+            w.set_view_mode('expanded')
+            assert w.canvas.find_withtag('button-probe-open')
+            w.probe_action('probe-open')
+            assert w.canvas.find_withtag('button-probe-start') and w.canvas.find_withtag('button-probe-cancel')
+            w.probe_action('probe-cancel')
+            w.set_view_mode('compact')
+            assert not w.canvas.find_withtag('button-probe-open')
+            return dict(tk_fallback_cases=cases, tk_confirmation=True)
         finally:
             w.meter.db.close()
             w.close()

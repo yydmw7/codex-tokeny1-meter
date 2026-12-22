@@ -15,7 +15,7 @@ from heapq import nlargest
 from catalog import foreign_rollout_name
 from costs import price_identity
 
-FIELDS=('input_tokens','cached_input_tokens','cache_write_input_tokens','output_tokens','reasoning_output_tokens','total_tokens')
+from ledger import FIELDS, belongs_to_rollout, difference, reconcile, timestamp, usage, zero
 
 
 def _user_question(content, kinds=()):
@@ -56,27 +56,6 @@ def _user_question(content, kinds=()):
     return ' '.join(' '.join(pieces).split()) or ('已发送附件' if attachment else '')
 
 
-def timestamp(raw):
-    try:return datetime.fromisoformat(raw.replace('Z','+00:00')).timestamp()
-    except (AttributeError,ValueError,OverflowError):return None
-
-
-def usage(raw):
-    if not isinstance(raw,dict):return None
-    if not all(k in raw for k in ('input_tokens','output_tokens')):return None
-    result={}
-    for key in FIELDS:
-        value=raw.get(key,0)
-        if isinstance(value,bool) or not isinstance(value,int) or value<0:return None
-        result[key]=value
-    if 'total_tokens' not in raw:result['total_tokens']=result['input_tokens']+result['output_tokens']
-    if result['cached_input_tokens']>result['input_tokens'] or result['reasoning_output_tokens']>result['output_tokens']:return None
-    return result
-
-
-def zero():return dict.fromkeys(FIELDS,0)
-
-
 @dataclass(frozen=True)
 class RequestCheckpoint:
     at: float
@@ -97,6 +76,10 @@ class SessionTelemetry:
         self.previous_native=None;self.file_signatures={}
         self.recent_revision=0;self.recent_cache=None;self.recent_cache_revision=-1
         self.read_warning=None
+        self.forked_from = None
+        self.parent_thread = None
+        self.inherited_snapshot = False
+        self.pending_write = False
         self.price_epoch = object()
         self.price_revision = 0
         self.price_models = set()
@@ -109,7 +92,7 @@ class SessionTelemetry:
         return self.turns.setdefault(ident,{'start':None,'end':None,'duration_ms':None,'failed':False,
                                          'fallback':zero(),'canonical':zero(),'requests':set(),'complete':False,
                                          'rejected_usage':False,'request_times':[],'reported_usage':None,'reported_at':None,
-                                         'fallback_complete':True,'fallback_observed':False,'elapsed_anchor':None,
+                                         'fallback_complete':True,'fallback_verified':True,'fallback_observed':False,'elapsed_anchor':None,
                                          'revision':0,'performance_cache':None,'completion_conflict':False,
                                          'price_contexts':[], 'price_requests':{}, 'price_fallback':[], 'questions':{},
                                          'unmeasured_requests':{}, 'anonymous_requests':False})
@@ -171,7 +154,8 @@ class SessionTelemetry:
         if request:
             # After compaction a token_count can echo a request on a smaller baseline.
             # A further, unmatched advance is independent evidence of additional usage.
-            use_request = total is None or request.at > at or request.total == total
+            use_request = (total is None or request.total == total or
+                           (request.at > at and difference(total, request.total) is None))
             if not use_request and usage({k: request.total[k] - total[k] for k in FIELDS}) is not None:
                 paired = (self.previous_native_change_at is not None
                           and self.previous_native_change_at <= request.at
@@ -205,10 +189,50 @@ class SessionTelemetry:
     def turn_usage(self,ident=None):
         state=self.turns.get(ident or self.turn)
         if not state:return zero()
-        return state['reported_usage'] or (state['canonical'] if state['requests'] else state['fallback'])
+        if not state['requests']:
+            return state['fallback']
+        # Current output/speed must never be inferred from a thread snapshot alone.
+        return reconcile(state['canonical'], state['reported_usage'], None)[0]
+
+    def turn_integrity(self, ident):
+        row = self.turns[ident]
+        if row['rejected_usage'] or row['unmeasured_requests']:
+            return 'partial'
+        if not row['requests']:
+            return 'aggregate' if row['fallback_observed'] else 'unknown'
+        _, partial = reconcile(row['canonical'], row['reported_usage'], row['fallback'], row['fallback_complete'] and row['fallback_verified'])
+        return 'partial' if partial or row['anonymous_requests'] else 'complete'
+
+    def accounting(self):
+        totals = zero()
+        states = set()
+        for ident, row in self.turns.items():
+            quality = self.turn_integrity(ident)
+            if quality == 'unknown':
+                continue
+            states.add(quality)
+            values = (reconcile(row['canonical'], row['reported_usage'], row['fallback'], row['fallback_complete'] and row['fallback_verified'])[0]
+                      if row['requests'] else row['fallback'])
+            for key in FIELDS:
+                totals[key] += values[key]
+        if self.pending_write or self.read_warning or self.rejected_records or 'partial' in states:
+            integrity = 'partial'
+        elif 'aggregate' in states:
+            integrity = 'aggregate'
+        elif not states:
+            integrity = 'unknown'
+        elif not self.forked_from and self.totals and totals['total_tokens'] != self.totals['total_tokens']:
+            integrity = 'partial'
+        else:
+            integrity = 'complete'
+        return dict(integrity=integrity, history=self.totals, local=totals if states else None,
+                    forked_from=self.forked_from, parent_thread=self.parent_thread)
+
 
     def poll(self):
         pending=[];self.changed=False;available=0
+        pending_before = self.pending_write
+        lost_source = False
         unobserved_mirrors=set()
         if self.read_warning and self.read_warning.startswith('部分日志'):self.read_warning=None
         for path in self.paths:
@@ -218,6 +242,8 @@ class SessionTelemetry:
                 if isinstance(exc,FileNotFoundError) and key not in self.file_signatures and foreign_rollout_name(path,self.session):
                     unobserved_mirrors.add(path)
                     continue
+                if isinstance(exc, FileNotFoundError) and key in self.file_signatures:
+                    lost_source = True
                 self.read_warning='部分日志不可读 · 将自动重试'
                 continue
             available+=1
@@ -234,7 +260,9 @@ class SessionTelemetry:
                 while True:
                     pos=stream.tell();line=stream.readline()
                     if not line or not line.endswith(b'\n'):
-                        self.offsets[key]=pos;break
+                        self.offsets[key]=pos
+                        state['partial_line'] = bool(line)
+                        break
                     head=line[:260]
                     if not any(t in head for t in (b'"session_meta"',b'"event_msg"',b'"turn_context"',b'"token_usage_record"',b'"response_item"')):continue
                     if b'"response_item"' in head and not (b'"role": "user"' in line[:500] or b'"role":"user"' in line[:500]):continue
@@ -244,18 +272,26 @@ class SessionTelemetry:
                     if not isinstance(obj,dict) or not isinstance(obj.get('payload'),dict):
                         self.read_warning='日志格式异常 · 已跳过';continue
                     payload=obj.get('payload') or {};typ=obj.get('type')
-                    if typ=='session_meta':
-                        state['owner']=payload.get('id')
-                        if payload.get('forked_from_id') or payload.get('forked_from_thread_id'):state['fork_at']=timestamp(obj.get('timestamp'))
+                    if not belongs_to_rollout(state, obj):
+                        if typ == 'session_meta' and state.get('owner') == self.session:
+                            self.parent_thread = state.get('parent')
+                            self.forked_from = state.get('fork') if not self.parent_thread else None
                         continue
-                    if state['owner'] and state['owner']!=self.session:continue
-                    at=timestamp(obj.get('timestamp'))
-                    if state['fork_at'] and at is not None and at<state['fork_at']:continue
+                    if state.get('owner') and state['owner'] != self.session:
+                        continue
                     if typ=='turn_context':state['turn']=payload.get('turn_id') or state['turn']
                     if payload.get('type') in ('task_started','turn_started'):state['turn']=payload.get('turn_id') or state['turn']
-                    pending.append((at or 0,obj.get('ordinal') or 0,obj,state['turn']))
+                    pending.append((timestamp(obj.get('timestamp')) or 0,obj.get('ordinal') or 0,obj,state['turn']))
             self.file_signatures[key]=signature
         if not available:raise FileNotFoundError('对话日志不存在或不可读')
+        if lost_source:
+            # Recompute from remaining mirrors so a vanished file cannot keep stale totals alive.
+            self._rebuild()
+            self.read_warning = '部分日志不可读 · 将自动重试'
+            return self
+        self.pending_write = any(s.get('partial_line') for s in self.file_states.values())
+        if pending_before != self.pending_write:
+            self.price_revision += 1
         if unobserved_mirrors:
             self.paths=[p for p in self.paths if p not in unobserved_mirrors]
         for _,_,obj,turn in sorted(pending,key=lambda r:(r[0],r[1])):
@@ -279,7 +315,14 @@ class SessionTelemetry:
                 if len(re.sub(r'\s+','',prompt))>=12 or not self.prompt:self.prompt=prompt
             return
         if typ == 'turn_context':
-            self._price_context(p.get('turn_id') or context_turn or self.turn, p, at)
+            ident = p.get('turn_id') or context_turn or self.turn
+            self._price_context(ident, p, at)
+            # Preserve the selected target separately from billed or rerouted models.
+            if ident:
+                row = self._turn(ident)
+                model, _, effort = price_identity(p)
+                if (at or 0) >= row.get('selection', (0,))[0]:
+                    row['selection'] = (at or 0, model, effort)
             return
         if typ=='event_msg':
             kind=p.get('type');ident=p.get('turn_id') or context_turn or self.turn or 'unknown'
@@ -336,6 +379,11 @@ class SessionTelemetry:
             total_has_reasoning = 'reasoning_output_tokens' in info['total_token_usage']
             last_has_reasoning = last is not None and 'reasoning_output_tokens' in info['last_token_usage']
             self.previous_native=dict(at=at,usage=total,turn=ident,has_reasoning=total_has_reasoning)
+            # A fork's first snapshot can simply repeat the parent's last response.
+            # Retain it as history and use it as the baseline for future deltas.
+            if self.forked_from and previous is None:
+                self.inherited_snapshot = True
+                return
             row=self._turn(ident);delta=None;complete=True
             if previous:
                 has_reasoning = total_has_reasoning and previous['has_reasoning']
@@ -353,6 +401,7 @@ class SessionTelemetry:
                 has_reasoning = last_has_reasoning
             if delta is None:complete=False
             row['fallback_complete'] &= complete
+            row['fallback_verified'] &= bool(delta and last and delta['total_tokens'] == last['total_tokens'])
             row['fallback_observed'] |= delta is not None
             if delta:
                 model, tier, effort = price_identity({**info, **p})
@@ -419,7 +468,8 @@ class SessionTelemetry:
             self.last_exact={'response_id':rid,'timestamp':obj.get('timestamp'),**values};self.changed=True
             self._touch(row)
         reported=usage(p.get('turn_token_usage'))
-        if reported is not None and (row['reported_at'] is None or (at or 0)>=row['reported_at']):
+        if reported is not None and (row['reported_usage'] is None or
+                                     reported['total_tokens'] >= row['reported_usage']['total_tokens']):
             if row['reported_usage']!=reported:self._touch(row)
             row['reported_usage']=reported;row['reported_at']=at or 0
         total=usage(p.get('thread_token_usage'))
@@ -465,7 +515,10 @@ class SessionTelemetry:
         if (not row['complete'] or row['failed'] or row['rejected_usage'] or row['unmeasured_requests']
                 or row['completion_conflict'] or not row['duration_ms']):return result
         if not row['requests'] and not row['fallback_complete']:return result
-        if row['reported_usage'] and row['canonical']['output_tokens']!=row['reported_usage']['output_tokens']:return result
+        if row['requests'] and self.turn_integrity(ident) == 'partial':
+            # An unrelated thread counter jump must not override measured turn output.
+            if row['reported_usage'] or row['anonymous_requests'] or row['fallback_verified']:
+                return result
         if row['requests'] and any(t is None or row['end'] is None or t>row['end'] or (row['start'] is not None and t<row['start']) for t in row['request_times']):return result
         result.update(tokens_per_second=output*1000/row['duration_ms'],kind='completed_turn',duration_ms=row['duration_ms'])
         row['performance_cache']=dict(result)

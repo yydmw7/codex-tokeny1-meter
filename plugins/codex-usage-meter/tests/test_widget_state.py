@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from widget import Widget
+from fingerprint import FingerprintPanel
 from widget_control import WidgetRequests
 
 A='00000001-0000-7000-8000-000000000001'
@@ -20,7 +21,7 @@ class Root:
     def deiconify(self):pass
 
 class WidgetStateTests(unittest.TestCase):
-    def test_reconnect_without_a_new_chat_keeps_verified_readings_visible(self):
+    def test_reconnect_without_a_new_chat_keeps_verified_identity(self):
         w = self.widget()
         w.thread = w.load_target = w.confirmed_thread = A
         w.sessions = [dict(id=A, name='同一个对话')]
@@ -50,15 +51,18 @@ class WidgetStateTests(unittest.TestCase):
 
     def widget(self):
         w=Widget.__new__(Widget);w.root=Root();w.q=queue.Queue();w.epoch=2;w.tails={};w.tail=None
-        w.current_view=None;w.last_composer_reading=None;w.reconnecting_thread=None
+        w.fingerprint = FingerprintPanel(None)
+        w.current_view=None;w.reconnecting_thread=None;w.thread=None;w.host=None
         w.follow=True;w.confirmed_thread=B;w.loading=True;w.error=None
         w.selector=None;w.app_active=True
         w.drag_end=Mock()
-        w.show_overlay=lambda:setattr(w,'visible',True)
-        w.draw=lambda:None;w.accept_tail=lambda tail:setattr(w,'tail',tail)
+        w.visible=False;w.history=[];w.last_render=None
+        w._ui_show=lambda:setattr(w,'visible',True)
+        w._draw_stats=Mock();w.hud_snapshot=lambda:dict(composer=('1 tok/s', ''))
+        w.accept_tail=lambda tail:setattr(w,'tail',tail)
         return w
 
-    def test_inline_values_belong_to_the_chat_that_is_reconnecting(self):
+    def test_inline_values_hide_until_reconnected_and_confirmed(self):
         w = self.widget()
         w.thread = w.confirmed_thread = w.load_target = A
         w.loading = False
@@ -66,24 +70,24 @@ class WidgetStateTests(unittest.TestCase):
         w.ipc = dict(connected=True, ids=[A])
         w.sessions = [dict(id=A, name='甲'), dict(id=B, name='乙')]
         snap = dict(turn={'speed_value':'41.2'}, session={'total_text':'1.24M'})
-        self.assertEqual(w.composer_readout(snap), ('41.2 tok/s', '累计 1.24M', False))
+        self.assertEqual(w.composer_readout(snap), ('41.2 tok/s', '累计 1.24M'))
         w.accept_ipc(dict(connected=False, ids=[]))
         self.assertTrue(w.loading)  # Details still require a confirmed route.
         snap['turn']['speed_value'] = '--'
         snap['session']['total_text'] = '—'
-        self.assertEqual(w.composer_readout(snap), ('41.2 tok/s', '累计 1.24M', True))
+        self.assertIsNone(w.composer_readout(snap))
         w.accept_ipc(dict(connected=True, ids=[A]))
-        self.assertEqual(w.composer_readout(snap), ('41.2 tok/s', '累计 1.24M', True))
+        self.assertIsNone(w.composer_readout(snap))
         w.tail = SimpleNamespace(prompt='')
         w._route_frame(w.host)
         snap['turn']['speed_value'] = '45.0'
         snap['session']['total_text'] = '1.25M'
-        self.assertEqual(w.composer_readout(snap), ('45.0 tok/s', '累计 1.25M', False))
+        self.assertEqual(w.composer_readout(snap), ('45.0 tok/s', '累计 1.25M'))
         w.accept_ipc(dict(connected=False, ids=[]))
         w.accept_ipc(dict(connected=True, ids=[B]))
-        self.assertEqual(w.composer_readout(snap), ('读取中', '', True))
+        self.assertIsNone(w.composer_readout(snap))
 
-    def test_inline_drops_cached_values_on_a_different_header_during_reconnect(self):
+    def test_inline_rejects_late_values_after_a_header_change(self):
         w = self.widget()
         w.thread = w.confirmed_thread = w.load_target = A
         w.loading, w.proposed = False, None
@@ -94,10 +98,10 @@ class WidgetStateTests(unittest.TestCase):
         w.composer_readout(snap)
         w.accept_ipc(dict(connected=False, ids=[]))
         w._route_frame(dict(hwnd=1, headers=['乙']))
-        self.assertEqual(w.composer_readout(snap), ('读取中', '', True))
+        self.assertIsNone(w.composer_readout(snap))
         w.q.put(('polled', (w.epoch, 'late old data')))
         w.pump_queue()
-        self.assertEqual(w.composer_readout(snap), ('读取中', '', True))
+        self.assertIsNone(w.composer_readout(snap))
 
     def test_new_local_usage_restores_a_verified_chat_even_if_ipc_stays_offline(self):
         w = self.widget()
@@ -112,11 +116,11 @@ class WidgetStateTests(unittest.TestCase):
         w.sync_performance = Mock()
         tail = SimpleNamespace(session=A, turn='t1', last_exact=None, totals={'total_tokens':100})
         Widget.accept_tail(w, tail)
-        self.assertEqual(w.composer_readout(snap), ('25.0 tok/s', '累计 100', True))
+        self.assertIsNone(w.composer_readout(snap))
         tail.totals['total_tokens'] = 160
         Widget.accept_tail(w, tail)
         snap['session']['total_text'] = '160'
-        self.assertEqual(w.composer_readout(snap), ('25.0 tok/s', '累计 160', False))
+        self.assertEqual(w.composer_readout(snap), ('25.0 tok/s', '累计 160'))
     def test_mcp_reuses_widget_across_data_directories_and_receives_its_pid(self):
         with tempfile.TemporaryDirectory() as tmp, patch('widget_control.runtime_dir',return_value=Path(tmp)):
             home = Path(tmp) / 'home'
@@ -154,7 +158,7 @@ class WidgetStateTests(unittest.TestCase):
     def test_late_poll_and_error_do_not_pollute_new_chat(self):
         w=self.widget();w.q.put(('polled',(1,'old')));w.q.put(('load_error',(1,'old failure')));w.pump()
         self.assertIsNone(w.tail);self.assertIsNone(w.error)
-    def test_switch_keeps_window_visible_and_waits_for_stable_identity(self):
+    def test_switch_hides_window_and_waits_for_stable_identity(self):
         w=self.widget();w.sessions=[dict(id=A,name='甲'),dict(id=B,name='乙')]
         w.ipc=dict(connected=True,ids=[A]);w.visible=True;w.host=None;w.manual=False;w.selector=None
         w.load_target=A;w.thread=A;w.proposed=None;w.proposed_at=0;w.proposed_samples=0
@@ -163,19 +167,19 @@ class WidgetStateTests(unittest.TestCase):
         data=dict(frames=[frame],foreground_pid=123)
         w.accept_frames(data);self.assertTrue(w.loading);self.assertEqual(w.load_target,A)
         w.proposed_at-=.3;w.accept_frames(data)
-        self.assertEqual(w.load_target,B);self.assertEqual(w.root.hidden,0);self.assertTrue(w.visible)
+        self.assertEqual(w.load_target,B);self.assertEqual(w.root.hidden,1);self.assertFalse(w.visible)
     def test_same_process_two_native_windows_use_foreground_handle(self):
         w=self.widget();w.sessions=[];w.ipc=dict(connected=False,ids=[]);w.visible=True
         w.host=dict(hwnd=98);w.manual=True;w.follow=False;w.position=lambda frame:None
         frames=[dict(is_codex=True,pid=123,hwnd=h) for h in (98,99)]
         w.accept_frames(dict(frames=frames,foreground_pid=123,foreground_hwnd=99))
-        self.assertEqual(w.host['hwnd'],99);self.assertFalse(w.manual);self.assertEqual(w.root.hidden,0)
+        self.assertEqual(w.host['hwnd'],99);self.assertFalse(w.manual);self.assertEqual(w.root.hidden,1)
     def test_hidden_startup_resolves_sole_host_when_widget_has_focus(self):
         w=self.widget();w.sessions=[];w.ipc=dict(connected=False,ids=[]);w.visible=False
         w.host=None;w.manual=False;w.follow=False;w.position=lambda frame:None
         frame=dict(is_codex=True,pid=123,hwnd=99)
         w.accept_frames(dict(frames=[frame],foreground_pid=os.getpid(),foreground_hwnd=100))
-        self.assertEqual(w.host['hwnd'],99);self.assertTrue(w.visible)
+        self.assertEqual(w.host['hwnd'],99);self.assertFalse(w.visible)
 
     def background_read(self):
         w = self.widget()

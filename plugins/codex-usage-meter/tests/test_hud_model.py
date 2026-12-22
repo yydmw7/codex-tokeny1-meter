@@ -246,6 +246,7 @@ class QtHUDSmokeTests(unittest.TestCase):
             path = Path(folder)
             window = QtHUDWindow(home=path/'home', data=path/'data', start_services=False)
             try:
+                window.app_active, window.loading, window.rate = True, False, 42.2
                 window.show_overlay()
                 app.processEvents()
                 QWidget.close(window)  # window manager bypasses the Python close() method

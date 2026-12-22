@@ -39,6 +39,7 @@ class HUDInteractionTests(unittest.TestCase):
         w.scale = 1.2222672202554166
         w.pin = False
         w.app_active = True
+        w.loading, w.rate = False, 42.2
         w.show_overlay()
         self.pointer = w.geometry().center()
         cursor = patch('hud_qt.QCursor')
@@ -86,6 +87,39 @@ class HUDInteractionTests(unittest.TestCase):
             w.position(w.host)
             w.draw()
             self.assertEqual(w.geometry(), geometry)
+
+    def test_probe_requires_two_separate_clicks_in_expanded_panel(self):
+        from fingerprint import Target
+        w = self.w
+        w.set_hover_opens_panel(False)
+        def click(action):
+            point = self.hit(action)
+            self.mouse(QEvent.MouseButtonPress, point)
+            self.mouse(QEvent.MouseButtonRelease, point)
+            w.repaint()
+        target = Target('demo', 'gpt-6.3-astra', 'high')
+        with patch.object(w, 'probe_target', return_value=target), patch('fingerprint.threading.Thread') as worker:
+            w.repaint()
+            self.assertFalse(any(key.startswith('probe-') for _, key, _ in w._hit_regions))
+            w._trigger_action('expand-pill')
+            self.finish_animation()
+            click('probe-open')
+            confirm = w.hud_snapshot()['probe']
+            self.assertIn('3.5 万 Token', confirm.lines[1])
+            self.assertIn('80 秒', confirm.lines[1])
+            click('probe-cancel')
+            worker.assert_not_called()
+            click('probe-open')
+            w._trigger_action('collapse')
+            self.finish_animation()
+            self.assertIsNone(w.fingerprint.pending)
+            w._trigger_action('expand-pill')
+            self.finish_animation()
+            click('probe-open')
+            click('probe-start')
+            worker.return_value.start.assert_called_once()
+            self.assertFalse(w.hud_snapshot()['probe'].buttons)
+            self.assertNotIn('probe', w.build_status_payload())
 
     def test_amount_click_toggles_and_switches_scopes_and_survives_a_live_refresh(self):
         w = self.w
@@ -213,6 +247,12 @@ class HUDInteractionTests(unittest.TestCase):
         self.assertIn('等待记录', labels())
         click('cost-round-requests-open-two')
         self.assertIn('等待本轮请求用量落盘。', labels())
+        w._trigger_action('collapse')
+        self.assertFalse(w.isVisible())  # Still no speed, total or output for a collapsed pill.
+        record('token_usage_record', 4, turn_id='two', response_id='second', usage=usage())
+        w.q.put(('polled', (w.epoch, tail)))
+        w.pump_queue()
+        self.assertTrue(w.isVisible())
 
     def test_dragging_title_previews_drop_and_survives_release_polling_and_restart(self):
         w = self.w

@@ -471,7 +471,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             ]
         elif state == 'error':
             self.error = '日志读取失败 · PermissionError'
-            self.loading = True
             self.rate = None
             self.performance = {'kind': 'unavailable', 'duration_ms': None}
             self.windows = []
@@ -535,9 +534,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self.setWindowTitle(title)
 
     def _ui_show(self):
-        self.show_overlay()
-
-    def show_overlay(self):
         self._ensure_native_style()
         if not self.isVisible():
             if os.name == 'nt':
@@ -548,7 +544,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 self.show()
         self.visible = True
         self._refresh_acrylic()
-        self.draw()
 
     def _ui_hide(self):
         self._expand_timer.stop()
@@ -562,7 +557,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.hide()
         self.visible = False
         self._strip_paint_key = None
-        self.update_composer_dots(False)
         self._sync_pulse_timer(False)
 
     def _ui_pos(self):
@@ -653,6 +647,12 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             return label.replace(' · ', '\n', 1)
         return label
 
+    def _probe_heights(self, snap, width):
+        metrics = QFontMetricsF(self._font(10))
+        area = QRectF(0, 0, width-34, 100000)
+        return [math.ceil(metrics.boundingRect(area, WRAPPED_TEXT, line).height()) + 3
+                for line in snap['probe'].lines]
+
     def _detail_layout(self, snap, width, breakdown=None):
         def text_height(font, text, space, minimum):
             bounds = QFontMetricsF(font).boundingRect(QRectF(0, 0, max(1, space), 100000), WRAPPED_TEXT, text)
@@ -671,6 +671,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             amount_height=max(text_height(self._font(11, medium=True), value, col_width-8, 22) for _, value in amounts),
             note_height=text_height(self._font(9.5), cost['note'], width-34, 14),
             breakdown_height=breakdown.height,
+            footer_height=38 + sum(self._probe_heights(snap, width)),
         )
 
     def _target_geometry(self, state, snap):
@@ -699,8 +700,14 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self._refresh_acrylic()
 
     def _morph_to_state(self, new_state, snap=None):
+        if new_state != 'expanded':
+            self.fingerprint.pending = None
+        snap = snap or self.hud_snapshot()
+        if new_state == 'pill' and not snap['composer']:
+            self._ui_hide()
+            return
         cur = self.geometry()
-        target = self._target_geometry(new_state, snap or self.hud_snapshot())
+        target = self._target_geometry(new_state, snap)
         self._morph_anim.stop()
         if target == cur:
             return
@@ -815,8 +822,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         if self.closed:
             return
         if self.visible and self.app_active:
-            if self.composer_strip and self._display_state == 'pill':
-                self.update_composer_dots(self._paint_snapshot['composer'][2])
             g = self.geometry()
             allowed = {int(self.host['hwnd'])} if self.host else set()
             if self.native_handle:
@@ -959,32 +964,21 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.update(QRectF(8*self.render_scale, 10*self.render_scale,
                                24*self.render_scale, 25*self.render_scale).toAlignedRect())
 
-    def _ui_composer_dots(self):
-        strip = self.composer_strip
-        if self.visible and strip and self._display_state == 'pill':
-            scale = self.render_scale
-            self.update(QRectF((strip.dots_x-1)*scale, 0, (strip.dots_width+2)*scale,
-                               strip.height*scale).toAlignedRect())
-
-    def draw(self):
-        snap = self.hud_snapshot()
+    def _draw_stats(self, snap):
         self._paint_snapshot = snap
         target = self._target_display_state()
-        if self._morph_anim.state() == QVariantAnimation.Stopped and self._press_pos is None and not self._menu_open and self.selector is None:
+        if not snap['composer']:
+            # Historical detail is still available, but there is no pill to animate from.
+            self._sync_size_immediate(snap)
+        elif self._morph_anim.state() == QVariantAnimation.Stopped and self._press_pos is None and not self._menu_open and self.selector is None:
             if target != self._display_state:
                 self._morph_to_state(target, snap)
             else:
                 self._sync_size_immediate(snap)
-        state_key = (self.thread, self.loading)
-        if state_key != self.last_render:
-            self.history.append(dict(at=time.time(), thread_id=self.thread, loading=self.loading, visible=self.visible))
-            self.history = self.history[-30:]
-            self.last_render = state_key
         inline = self.composer_strip and self._display_state == 'pill'
         if inline:
             self._sync_pulse_timer(False)
-            speed, total, waiting = snap['composer']
-            self.update_composer_dots(waiting)
+            speed, total = snap['composer']
             # Collapsing the sidebar can move the layered window without changing its text or size.
             key = (self.composer_strip.x, self.composer_strip.y,
                    self.composer_strip.logical_width, self.render_scale, self.composer_background,
@@ -995,7 +989,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
             self.update()
             return
         self._strip_paint_key = None
-        self.update_composer_dots(False)
         toast_alive = bool(self._toast_text and time.monotonic() < self._toast_until)
         self._sync_pulse_timer(bool(self.visible and self.app_active and (snap['header']['pulse'] or toast_alive)))
         self.update()
@@ -1197,7 +1190,9 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self.setCursor(Qt.ArrowCursor)
 
     def _trigger_action(self, action):
-        if action == 'theme':
+        if action.startswith('probe-'):
+            self.probe_action(action)
+        elif action == 'theme':
             self.cycle_skin()
         elif action == 'view':
             self.toggle_pin_view()
@@ -1569,7 +1564,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def _paint_composer_strip(self, p, w, h, snap):
         strip = self.composer_strip
-        speed, total, waiting = snap['composer']
+        speed, total = snap['composer']
         if strip.logical_width != strip.wide:
             total = ''
         font = QFont('Segoe UI')
@@ -1586,9 +1581,6 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         if total:
             p.setPen(QColor(secondary))
             p.drawText(QPointF(total_x, baseline), total)
-        if waiting:
-            p.setPen(QColor(secondary))
-            p.drawText(QPointF(strip.dots_x, baseline), self.composer_dots)
 
     # --- State 1: Pill HUD ---
     def _paint_pill(self, p: QPainter, w: float, h: float, snap: dict, theme: dict):
@@ -1601,7 +1593,14 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
         # Hero speed readout
         speed = snap['turn']['speed_value']
-        if theme.get('pixel_digits'):
+        sep_x = 130.0
+        if speed == '--':
+            if not snap['composer']:
+                return
+            p.setFont(self._font(12, medium=True))
+            p.setPen(QColor(theme['fg']))
+            p.drawText(QRectF(30.0, 0, 99, h), Qt.AlignVCenter | Qt.AlignLeft, snap['composer'][0])
+        elif theme.get('pixel_digits'):
             step = 2.4 if len(speed) <= 5 else 2.0
             end_x = self._draw_pixel_number(p, 31.0, cy - 7 * step / 2.0, speed, step, theme['fg'])
             sx = end_x + 3.0
@@ -1621,10 +1620,11 @@ class QtHUDWindow(QWidget, RuntimeEngine):
                 p.drawText(QRectF(30.0, 0, 88, h), Qt.AlignVCenter | Qt.AlignLeft, speed)
                 sx = 30.0 + fm.horizontalAdvance(speed) + 3.5
 
-        p.setFont(self._font(10, mono=True))
-        p.setPen(QColor(theme['muted']))
-        p.drawText(QRectF(sx, 1.5, 36, h), Qt.AlignVCenter | Qt.AlignLeft, 'tok/s')
-        sep_x = max(130.0, sx + 38.0)
+        if speed != '--':
+            p.setFont(self._font(10, mono=True))
+            p.setPen(QColor(theme['muted']))
+            p.drawText(QRectF(sx, 1.5, 36, h), Qt.AlignVCenter | Qt.AlignLeft, 'tok/s')
+            sep_x = max(130.0, sx + 38.0)
 
         # Hairline vertical separator
         p.setPen(QPen(_qcolor(theme['border'], max(34, theme['border_alpha'])), 1.0))
@@ -1717,6 +1717,33 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         self._draw_resize_grips(p, w, h, theme)
 
     # --- State 3: Expanded Frosted-Glass Detail HUD ---
+    def _paint_probe(self, p, w, bottom, snap, theme):
+        panel = snap['probe']
+        heights = self._probe_heights(snap, w)
+        y = bottom - 38 - sum(heights)
+        p.setPen(QPen(_qcolor(theme['border'], max(22, theme['border_alpha'])), 1.0))
+        p.drawLine(QPointF(16, y), QPointF(w-16, y))
+        right = w-16
+        p.setFont(self._font(10, medium=True))
+        for action, label in reversed(panel.buttons):
+            width = math.ceil(QFontMetricsF(p.font()).horizontalAdvance(label)) + 20
+            rect = QRectF(right-width, y+7, width, 24)
+            self._hit_regions.append((rect, action, 'Dubias 行为指纹 · 独立请求，结果仅供参考'))
+            alpha = 56 if self._hover_target == action else 26
+            self._draw_rounded_box(p, rect, 6, _qcolor(theme['accent'], alpha),
+                                   _qcolor(theme['accent'], alpha+30), 0.8)
+            p.setPen(QColor(theme['accent']))
+            p.drawText(rect, Qt.AlignCenter, label)
+            right -= width+6
+        p.setPen(QColor(theme['fg']))
+        p.drawText(QRectF(16, y+7, right-16, 24), Qt.AlignVCenter | Qt.AlignLeft, panel.title)
+        y += 38
+        p.setPen(QColor(theme['muted']))
+        p.setFont(self._font(10))
+        for line, height in zip(panel.lines, heights):
+            p.drawText(QRectF(16, y, w-32, height), WRAPPED_TEXT, line)
+            y += height
+
     def _paint_expanded(self, p: QPainter, w: float, h: float, snap: dict, theme: dict):
         self._draw_card_shell(p, w, h, 16.0, theme)
         pad = 16.0
@@ -1884,7 +1911,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         y += 10.0
         p.setFont(self._font(10.5, medium=True))
         p.setPen(QColor(theme['muted']))
-        p.drawText(QRectF(pad, y, 80.0, 16.0), Qt.AlignVCenter | Qt.AlignLeft, '对话累计')
+        p.drawText(QRectF(pad, y, 80.0, 16.0), Qt.AlignVCenter | Qt.AlignLeft, snap['session']['label'])
         cache_pct = snap['session']['cache_hit_percent']
         p.setFont(self._font(10.5, medium=True, mono=True))
         p.setPen(QColor(theme['ok'] if (cache_pct is not None and cache_pct >= 50) else theme['muted']))
@@ -2042,6 +2069,7 @@ class QtHUDWindow(QWidget, RuntimeEngine):
         # 5) Actionable Feedback Banner (only when needed)
         if snap['feedback']['visible']:
             self._draw_feedback_banner(p, w, layout.feedback_top, snap, theme)
+        self._paint_probe(p, w, layout.height-8, snap, theme)
 
         # Transient toast chip (e.g. "缩放 125%" / "主题：凝霜浅雾")
         if self._toast_text and time.monotonic() < self._toast_until:
@@ -2056,6 +2084,8 @@ class QtHUDWindow(QWidget, RuntimeEngine):
 
     def paintEvent(self, event):
         self._hit_regions.clear()
+        if self._display_state == 'pill' and not self._paint_snapshot['composer']:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)

@@ -276,7 +276,7 @@ def estimate(tail, state, *, request_turn=None):
             requests.sort(key=lambda item: item['at'] if item['at'] is not None else float('inf'))
             for index, item in enumerate(requests, 1):
                 item['number'] = index
-        partial = row['rejected_usage'] or bool(unmeasured) or (not canonical and not row['fallback_complete'])
+        partial = tail.turn_integrity(ident) == 'partial' or (not canonical and not row['fallback_complete'])
         if row['reported_usage'] is not None:
             partial |= tuple(observed) != count_tokens(row['reported_usage'])
         if canonical and row['fallback_observed'] and not covers_tokens(observed, count_tokens(row['fallback'])):
@@ -327,10 +327,13 @@ def estimate(tail, state, *, request_turn=None):
         if requests is not None:
             entry['requests'] = requests
         rounds.append((stamp, entry))
-    if tail and tail.totals is not None:
+    # Thread checkpoints of a fork include inherited history; price only its own work.
+    if tail and tail.totals is not None and not tail.forked_from:
         session.partial |= tuple(accounted) != count_tokens(tail.totals)
-    if tail and tail.request_checkpoint:
+    if tail and tail.request_checkpoint and not tail.forked_from:
         session.partial |= not covers_tokens(accounted, count_tokens(tail.request_checkpoint.total))
+    accounting = tail.accounting() if tail else {}
+    session.partial |= accounting.get('integrity') == 'partial'
     session_text, session_detail = session.display(fx)
     ordered_rounds = []
     number = 0
@@ -342,6 +345,12 @@ def estimate(tail, state, *, request_turn=None):
             entry['number'] = number
         ordered_rounds.append(entry)
     detail = []
+    if accounting.get('forked_from'):
+        from hud_model import compact_tokens
+        local = accounting['local']
+        detail.append('分支新增 ' + (compact_tokens(local['total_tokens']) if local else '未知') + ' token · 仅估算新增')
+    if accounting.get('integrity') == 'aggregate':
+        detail.append('仅有累计快照')
     if failed:
         if any(k in catalog for k in failed):
             detail.append('更新失败，沿用缓存')
@@ -353,7 +362,7 @@ def estimate(tail, state, *, request_turn=None):
         detail.append('用量记录不完整')
     if assumed:
         detail.append('未记速度按标准档')
-    return dict(turn=turn_text, turn_id=tail.turn if tail else None, current=current,
+    return dict(accounting=accounting, turn=turn_text, turn_id=tail.turn if tail else None, current=current,
                 session=session_text, fx_date=fx['date'] if fx else None,
                 note=' · '.join(detail), models=sorted(models), unpriced=session.missing,
                 incomplete=bool(session.partial), assumed_standard=bool(assumed),
