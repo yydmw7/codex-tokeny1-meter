@@ -112,12 +112,13 @@ class LedgerTests(unittest.TestCase):
         self.report()
         self.path.unlink()
         self.assertEqual(self.report()['totals']['total_tokens'],120)
-        self.assertEqual(self.m.db.execute('SELECT file FROM events').fetchone()[0],str(second))
+        # Windows TEMP may use an 8.3 alias. The index stores the resolved path.
+        self.assertEqual(self.m.db.execute('SELECT file FROM events').fetchone()[0], str(second.resolve()))
         dest = self.home/'archived_sessions'
         dest.mkdir()
         migrated = second.rename(dest/'renamed.jsonl')
         self.assertEqual(self.report()['scan']['removed_files'],1)
-        self.assertEqual(self.m.db.execute('SELECT file FROM events').fetchone()[0],str(migrated))
+        self.assertEqual(self.m.db.execute('SELECT file FROM events').fetchone()[0], str(migrated.resolve()))
         with patch.object(self.m,'_scan_file',side_effect=PermissionError()):
             self.assertEqual(self.report()['integrity']['status'],'partial')
             self.assertEqual(self.report()['totals']['total_tokens'],120)
